@@ -1,0 +1,86 @@
+# Builds the converter for Windows and macOS (Apple Silicon + Intel). Artifacts on every push; a tag "v*" also
+# publishes them as a GitHub release. The PSP player (ports/class09/converter/payload/DATA.PSP) is built locally with pspdev
+# and committed via ports/class09/converter/update_payload.sh.
+name: converter
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            plat: windows-x64
+          - os: macos-latest
+            plat: macos-arm64
+          - os: macos-15-intel
+            plat: macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python packages
+        run: python -m pip install pyinstaller pillow numpy lz4
+
+      - name: ffmpeg (Windows, BtbN GPL build)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $u = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest $u -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ff
+          New-Item -ItemType Directory -Force ports/class09/converter/bin/windows-x64 | Out-Null
+          Get-ChildItem ff -Recurse -Include ffmpeg.exe,ffprobe.exe | Copy-Item -Destination ports/class09/converter/bin/windows-x64
+          ports/class09/converter/bin/windows-x64/ffmpeg.exe -hide_banner -encoders | Select-String "libx264|libmp3lame|mpeg1video"
+
+      - name: ffmpeg (macOS, static build)
+        if: runner.os == 'macOS'
+        run: |
+          a=arm64; [ "${{ matrix.plat }}" = macos-x64 ] && a=amd64
+          mkdir -p ports/class09/converter/bin/${{ matrix.plat }}
+          for t in ffmpeg ffprobe; do
+            curl -sSL -o $t.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$a/release/$t.zip"
+            unzip -o -q $t.zip -d ports/class09/converter/bin/${{ matrix.plat }}
+          done
+          chmod +x ports/class09/converter/bin/${{ matrix.plat }}/*
+          ports/class09/converter/bin/${{ matrix.plat }}/ffmpeg -hide_banner -encoders | grep -E "libx264|libmp3lame|mpeg1video"
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          pyinstaller --noconfirm --distpath dist --workpath build ports/class09/converter/c09convert.spec
+          Compress-Archive -Path dist/Class09Converter.exe, ports/class09/converter/LICENSES.txt -DestinationPath Class09Converter-windows-x64.zip
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --distpath dist --workpath build ports/class09/converter/c09convert.spec
+          codesign --force --deep --sign - "dist/Class of 09 PSP Converter.app"
+          (cd dist && ditto -c -k --keepParent "Class of 09 PSP Converter.app" ../Class09Converter-${{ matrix.plat }}.zip)
+
+      - name: Smoke test (starts, finds its ffmpeg)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then E=dist/Class09Converter.exe; else E="dist/Class of 09 PSP Converter.app/Contents/MacOS/Class09Converter"; fi
+          "$E" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Class09Converter-${{ matrix.plat }}
+          path: Class09Converter-${{ matrix.plat }}.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Class09Converter-${{ matrix.plat }}.zip

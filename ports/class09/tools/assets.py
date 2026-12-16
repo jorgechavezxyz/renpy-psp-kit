@@ -1,0 +1,458 @@
+"""Convert game assets for the runtime.
+
+Usage: assets.py [scene_label ...]     (no labels = every scene in build/story/tl)
+
+Naming rule (mirrored in the runtime, see asset_path() in player.c):
+    original game-relative path -> lowercase, spaces -> '_', images get a .png extension.
+    e.g. 'images/school front.jpg' -> build/assets/images/school_front.png
+Images are scaled by 0.25 (1920x1080 -> 480x270). Flips are applied at runtime.
+"""
+import subprocess
+import sys
+from pathlib import Path
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fontbake import bake  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+GAME = Path.home() / "Documents" / "Class of '09" / "game"
+TL = ROOT / "build" / "story" / "tl"
+OUT = ROOT / "build" / "assets"
+SCALE = 0.25
+try:  # re-pack textures when this converter changes (not available inside a packaged app)
+    _SELF_MTIME = Path(__file__).stat().st_mtime
+except OSError:
+    _SELF_MTIME = 0
+FFMPEG, FFPROBE = "ffmpeg", "ffprobe"
+SCREENS = ROOT / "reference" / "decompiled" / "screens.rpy"  # decompiled screens.rpyc (endings, credits)
+
+
+def _run(*a, **k):
+    """subprocess.run without a console window popping up per ffmpeg call on Windows (converter app)"""
+    if sys.platform == "win32":
+        k.setdefault("creationflags", 0x08000000)  # CREATE_NO_WINDOW
+    return subprocess.run(*a, **k)
+
+
+PROGRESS = None  # converter app: callable(done, total, message)
+
+
+def configure(game, out, tl, ffmpeg="ffmpeg", ffprobe="ffprobe", progress=None, screens=None):
+    """Point the converter at a game folder, timelines and an output folder (converter app)."""
+    global GAME, OUT, TL, FFMPEG, FFPROBE, PROGRESS, SCREENS
+    if screens:
+        SCREENS = Path(screens)
+    GAME, OUT, TL = Path(game), Path(out), Path(tl)
+    FFMPEG, FFPROBE, PROGRESS = str(ffmpeg), str(ffprobe), progress
+    CROPS.clear()
+
+
+def out_name(rel: str) -> Path:
+    p = Path(rel.lower().replace(" ", "_"))
+    if p.suffix in (".jpg", ".jpeg", ".webp", ".png"):
+        p = p.with_suffix(".png")
+    return OUT / p
+
+
+def find_src(rel: str) -> Path:
+    p = GAME / rel
+    if p.exists():
+        return p
+    # ambience paths in the script are 'audio/Ambience/x.mp3'
+    alt = GAME.parent / rel
+    return alt
+
+
+CROPS = {}  # out-relative path -> (x, y, full_w, full_h) at 480x270 scale
+
+
+def conv_image(rel):
+    """Scale by 0.25, then crop to the visible (alpha > 0) box. Textures are padded to powers of two on PSP, so a
+    150x270 sprite costs 256x512 but its ~150x250 visible part only 256x256: cropping cuts texture memory ~2.6x.
+    The offset and full size go to images/crop.txt so placement and rotation stay exact."""
+    dst = out_name(rel)
+    key = str(dst.relative_to(OUT))
+    if dst.exists() and key in CROPS:
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.open(find_src(rel)).convert("RGBA")
+    im = im.resize((max(1, round(im.width * SCALE)), max(1, round(im.height * SCALE))), Image.LANCZOS)
+    box = im.getchannel("A").getbbox() or (0, 0, 1, 1)
+    CROPS[key] = (box[0], box[1], box[2] - box[0], box[3] - box[1], im.width, im.height)
+    im = im.crop(box)
+    if im.width > 512 or im.height > 512:  # PSP texture limit; only 4K backgrounds shown at zoom ~0.5 hit this
+        f = 512 / max(im.width, im.height)
+        im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
+    im.save(dst, optimize=True)
+
+
+def load_crops():
+    f = OUT / "images" / "crop.txt"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            k, *v = line.split(" ")
+            if len(v) == 6:
+                CROPS[k] = tuple(map(int, v))
+
+
+def save_crops():
+    f = OUT / "images" / "crop.txt"
+    # path  visible-box x y w h  full w h   (all in 480x270-scale px; the texture itself may be smaller)
+    f.write_text("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if k.startswith("images/")))
+
+
+def conv_audio(rel, mono=False):
+    dst = out_name(rel)
+    if dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    args = [FFMPEG, "-y", "-loglevel", "error", "-i", str(find_src(rel)), "-ar", "44100"]
+    args += ["-ac", "1", "-b:a", "64k"] if mono else ["-b:a", "96k"]
+    _run(args + [str(dst)], check=True)
+
+
+LCD_SRC = (126, 39, 334, 177)   # the Sidekick's screen (with its thin rim) in the cropped choice_window, 473x223
+LCD_DST = (110, 36, 348, 182)   # widened into the black bezel: clear of the camera dot (x ~105) and the logos
+
+
+def widen_lcd(im):
+    """The original screen is ~205 px wide at PSP size, too narrow for the choice text. Stretch it (rim and
+    gradient included) over the surrounding black bezel, so it reads as the same phone with a bigger screen."""
+    lcd = im.crop(LCD_SRC).resize((LCD_DST[2] - LCD_DST[0], LCD_DST[3] - LCD_DST[1]), Image.LANCZOS)
+    im = im.copy(); im.paste(lcd, LCD_DST[:2])
+    return im
+
+
+def conv_gui(rel, name, manifest):
+    """Full-screen overlays are cropped to their visible box; the manifest keeps the offset (480x270 screen px)."""
+    dst = OUT / "gui" / f"{name}.png"
+    im = Image.open(find_src(rel)).convert("RGBA")
+    w, h = max(1, round(im.width * SCALE)), max(1, round(im.height * SCALE))
+    im = im.resize((w, h), Image.LANCZOS)
+    box = im.getbbox() or (0, 0, 1, 1)
+    if rel.endswith("main_menu.png") or "game_menu" in rel:
+        box = (0, 0, w, h)
+    im = im.crop(box)
+    if name == "choice_window":
+        im = widen_lcd(im)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    im.save(dst, optimize=True)
+    manifest.append(f"{name} {box[0]} {box[1]} {im.width} {im.height}")
+
+
+GUI_ITEMS = [
+    ("gui/textbox.png", "textbox"), ("gui/choice_window.png", "choice_window"), ("gui/main_menu.png", "main_menu"),
+    ("gui/ClassOf09logo.png", "logo"), ("gui/nvl.png", "nvl"), ("gui/ending_tracker/text_access.png", "text_access"),
+    ("gui/ending_tracker/ending_tracker_pda.png", "et_pda"), ("gui/ending_tracker/base_screen.png", "et_base"),
+    ("gui/ending_tracker/screen_overlay.png", "et_overlay"), ("gui/ending_tracker/faceplate.png", "et_faceplate"),
+    ("gui/ending_tracker/highlight_bar.png", "et_highlight"), ("gui/ending_tracker/texting_back.png", "et_back"),
+    ("gui/ending_tracker/texting_scrollbar.png", "et_scroll"), ("gui/ending_tracker/confirm_bubble.png", "et_bubble"),
+    ("gui/game_menu.png", "game_menu"), ("gui/about_feather.png", "about_feather"),
+] + [(f"images/{b}{sfx}.png", f"{b.lower()}{sfx.lower()}") for b in ("NEWGAME", "CONTINUE", "OPTIONS", "ABOUT", "EXIT")
+     for sfx in ("", "_selected")]
+
+SFX = ["MainMenuPress", "MainMenuRollover", "NewTextAlert", "PhoneSelect", "Phone_button", "Phone_close", "Phone_slide"]
+
+
+PMF_VF = "scale=480:270:flags=lanczos,pad=480:272:0:1,fps=30000/1001"
+
+
+def encode_pmf(inputs: list, out: Path, vf: str = PMF_VF):
+    """PSP hardware-decoded cutscene (sceMpeg on the Media Engine), encoded and muxed like Sony-authored PMF files:
+    H.264 Main@2.1 480x272 29.97 fps, CABAC, 1 reference frame, no B-frames, fixed 59-frame GOPs, access-unit
+    delimiters and HRD/picture-timing SEI; packed by tools/pmfmux.py (PSMF header, per-GOP AU tables)."""
+    import pmfmux
+    tmp = out.with_suffix(".h264")
+    _run([FFMPEG, "-y", "-loglevel", "error", *inputs, "-an", "-vf", vf + ",format=yuv420p",
+                    "-c:v", "libx264", "-profile:v", "main", "-level:v", "2.1", "-preset", "slow",
+                    "-crf", "20", "-maxrate", "2500k", "-bufsize", "2500k", "-bf", "0", "-refs", "1",
+                    "-g", "59", "-keyint_min", "59", "-sc_threshold", "0",
+                    "-x264opts", "aud=1:weightp=0:nal-hrd=vbr:pic-struct=1:8x8dct=0", "-f", "h264", str(tmp)], check=True)
+    out.write_bytes(pmfmux.build(tmp.read_bytes()))
+    tmp.unlink()
+
+
+def conv_video(src: Path):
+    """Cutscenes: MPEG-1 video (pl_mpeg on device) + MP3 audio. 480x272, 29.97 fps, <=1.5 Mbps (see PLAN 0c)."""
+    n = src.stem.lower().replace(" ", "_")
+    vdir = OUT / "video"
+    vdir.mkdir(parents=True, exist_ok=True)
+    m1v, mp3 = vdir / f"{n}.m1v", vdir / f"{n}.mp3"
+    if not m1v.exists():
+        _run([FFMPEG, "-y", "-loglevel", "error", "-i", str(src), "-an", "-vf",
+                        "scale=480:270:flags=lanczos,pad=480:272:0:1,fps=30000/1001", "-c:v", "mpeg1video",
+                        "-b:v", "900k", "-maxrate", "1500k", "-bufsize", "1000k", "-g", "30", "-bf", "0",
+                        "-f", "mpeg1video", str(m1v)], check=True)
+    pmf = vdir / f"{n}.pmf"
+    if not pmf.exists():
+        encode_pmf(["-i", str(src)], pmf)
+    has_audio = _run([FFPROBE, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name",
+                                "-of", "csv=p=0", str(src)], capture_output=True, text=True).stdout.strip()
+    if has_audio and not mp3.exists():
+        _run([FFMPEG, "-y", "-loglevel", "error", "-i", str(src), "-vn", "-ar", "44100", "-b:a", "96k",
+                        str(mp3)], check=True)
+
+
+def conv_endings():
+    """Ending-tracker texts from screens.rpy (Python dict literals) -> endings.txt for the runtime."""
+    import ast, re
+    src = SCREENS.read_text()
+    dicts = {}
+    for key in ("endings_name", "endings_details", "ending_text"):
+        m = re.search(r"default " + key + r" = (\{.*?\n    \})", src, re.S)
+        dicts[key] = ast.literal_eval(m.group(1))
+    with open(OUT / "endings.txt", "w") as f:
+        for e in sorted(dicts["ending_text"]):
+            txt = dicts["ending_text"][e].replace("\n", "\\n")
+            f.write(f"E {e}\t{dicts['endings_name'][e].rstrip()}\t{dicts['endings_details'][e]}\t{txt}\n")
+
+
+def conv_about():
+    """About / Actors / Artists texts -> about.txt (sections start with '#', Ren'Py {tags} stripped)."""
+    import re
+    src = SCREENS.read_text()
+    strip = lambda t: re.sub(r"\{[^}]*\}", "", t).replace("\\n", "\n").strip("\n")
+    about = re.search(r'screen about\(\):.*?text _\("(.*?)"\)', src, re.S).group(1)
+    parts = {k: re.search(k + r' = _\("""(.*?)"""\)', src, re.S).group(1) for k in ("actor_credits", "char_credits", "artist_credits")}
+    actors = [f"{a}\t{c}" for a, c in zip(strip(parts["actor_credits"]).split("\n"), strip(parts["char_credits"]).split("\n"))]
+    actors += strip(parts["actor_credits"]).split("\n")[len(actors):]
+    with open(OUT / "about.txt", "w") as f:
+        f.write("#ABOUT\n" + strip(about).strip() + "\n#ACTORS\n" + "\n".join(actors) + "\n#ARTISTS\n" + strip(parts["artist_credits"]) + "\n")
+
+
+def conv_newmessage():
+    """Main-menu 'new message' animation (59 full-screen RGBA frames, 0.041 s each) pre-composited over the static
+    main menu (background, idle buttons, logo at its base size, phone icon) and encoded like a cutscene: 59 full-screen
+    textures would never fit in PSP memory, and MPEG-1 has no alpha."""
+    out = OUT / "video" / "newmessage.m1v"
+    pmf = out.with_suffix(".pmf")
+    if out.exists():
+        if not pmf.exists():  # frames already gone: encode from the MPEG-1
+            encode_pmf(["-i", str(out)], pmf, "null")
+        return
+    W, H = 480, 270
+    base = Image.open(GAME / "gui/main_menu.png").convert("RGBA").resize((W, H), Image.LANCZOS)
+    for b in ("NEWGAME", "CONTINUE", "OPTIONS", "ABOUT", "EXIT"):
+        im = Image.open(GAME / f"images/{b}.png").convert("RGBA").resize((W, H), Image.LANCZOS)
+        base.alpha_composite(im)
+    logo = Image.open(GAME / "gui/ClassOf09logo.png").convert("RGBA").resize((round(580 * 1.2 / 4), round(395 * 1.2 / 4)), Image.LANCZOS)
+    base.alpha_composite(logo, (round(W * 0.7 - logo.width / 2), round(H * 0.3 - logo.height / 2)))
+    ph = Image.open(GAME / "gui/ending_tracker/text_access.png").convert("RGBA").resize((56, 30), Image.LANCZOS)
+    base.alpha_composite(ph, (round((W - 56) * 0.925), round((H - 30) * 0.9)))
+    frames = sorted((GAME / "NewMessageSequence").glob("*.png"))
+    tmp = OUT / "video" / "_nm"
+    tmp.mkdir(parents=True, exist_ok=True)
+    for i, f in enumerate(frames):
+        fr = base.copy()
+        fr.alpha_composite(Image.open(f).convert("RGBA").resize((W, H), Image.LANCZOS))
+        canvas = Image.new("RGB", (W, 272))
+        canvas.paste(fr.convert("RGB"), (0, 1))
+        canvas.save(tmp / f"{i:03d}.png")
+    _run([FFMPEG, "-y", "-loglevel", "error", "-framerate", "24.39", "-i", str(tmp / "%03d.png"),
+                    "-vf", "fps=30000/1001", "-c:v", "mpeg1video", "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "1000k",
+                    "-g", "30", "-bf", "0", "-f", "mpeg1video", str(out)], check=True)
+    encode_pmf(["-framerate", "24.39", "-i", str(tmp / "%03d.png")], pmf, "fps=30000/1001")
+    import shutil
+    shutil.rmtree(tmp)
+
+
+def conv_c9t():
+    """Pre-decoded textures for the PSP: PNG decoding was 95% of scene-load time there. Each image also gets a .c9t:
+    'C9T1', width, height, format (0 = BGR565 for opaque images, 1 = RGBA8888), all u32 little-endian, then the
+    pixels as one LZ4 frame (lz4 -9; decompresses far faster than PNG's zlib + filters)."""
+    import numpy as np, struct
+    for png in list((OUT / "images").rglob("*.png")) + list((OUT / "gui").rglob("*.png")):
+        dst = png.with_suffix(".c9t")
+        if dst.exists() and dst.stat().st_mtime >= max(png.stat().st_mtime, _SELF_MTIME):
+            continue
+        a = np.asarray(Image.open(png).convert("RGBA"))
+        h, w = a.shape[:2]
+        if (a[:, :, 3] == 255).all():
+            # 4x4 ordered dither before cutting to 5/6/5 bits: hides banding in skies and gradients
+            bayer = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], np.float32) / 16 - 0.5
+            th = np.tile(bayer, (h // 4 + 1, w // 4 + 1))[:h, :w]
+            f = a[:, :, :3].astype(np.float32)
+            f[:, :, 0] += th * 8; f[:, :, 1] += th * 4; f[:, :, 2] += th * 8
+            q = np.clip(f + np.array([4, 2, 4], np.float32), 0, 255).astype(np.uint16)
+            r, g, b = q[:, :, 0], q[:, :, 1], q[:, :, 2]
+            raw = (((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3)).astype("<u2").tobytes(); fmt = 0
+        else:
+            raw = a.tobytes(); fmt = 1
+        import lz4.frame
+        z = lz4.frame.compress(raw, compression_level=9)
+        dst.write_bytes(struct.pack("<4sIII", b"C9T1", w, h, fmt) + z)
+
+
+BTN_SIZE = 15  # final px at 480x272
+
+
+def conv_buttons(manifest):
+    """Button prompt icons in the PlayStation style, drawn here (no Sony artwork): dark round face with a soft
+    gradient and a light rim, symbol in its classic colour; START as a pill; d-pad with the active arms lit.
+    Drawn at 8x and downscaled for clean anti-aliasing. Listed in gui.txt at 0,0 (drawn at an explicit position)."""
+    from PIL import ImageDraw, ImageFont, ImageFilter
+    S8 = 8
+    COL = {"cross": (124, 178, 232), "circle": (255, 102, 102), "triangle": (64, 226, 160), "square": (255, 105, 248)}
+
+    def face(w, h, radius):
+        W, H = w * S8, h * S8
+        im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        # shadow
+        sh = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(sh).rounded_rectangle((S8 * 0.5, S8 * 1.2, W - S8 * 0.5, H - 1), radius * S8, fill=120)
+        im.putalpha(sh.filter(ImageFilter.GaussianBlur(S8 * 0.6)))
+        im = Image.composite(Image.new("RGBA", (W, H), (0, 0, 0, 255)), Image.new("RGBA", (W, H), (0, 0, 0, 0)), im.getchannel("A"))
+        # rim + vertical gradient face
+        d = ImageDraw.Draw(im)
+        box = (S8 * 0.5, S8 * 0.3, W - S8 * 0.5, H - S8 * 1.0)
+        d.rounded_rectangle(box, radius * S8, fill=(150, 150, 155, 255))
+        inner = (box[0] + S8 * 0.9, box[1] + S8 * 0.9, box[2] - S8 * 0.9, box[3] - S8 * 0.9)
+        grad = Image.new("RGBA", (W, H))
+        for y in range(H):
+            k = y / H
+            c = int(78 - 52 * k)
+            ImageDraw.Draw(grad).line((0, y, W, y), fill=(c, c, c + 3, 255))
+        m = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(m).rounded_rectangle(inner, max(1, radius * S8 - S8), fill=255)
+        im.paste(grad, (0, 0), m)
+        return im, inner
+
+    def finish(im, name):
+        w, h = im.width // S8, im.height // S8
+        out = im.resize((w, h), Image.LANCZOS)
+        out.save(OUT / "gui" / f"{name}.png")
+        manifest.append(f"{name} 0 0 {w} {h}")
+
+    n = BTN_SIZE
+    for sym, col in COL.items():
+        im, (x0, y0, x1, y1) = face(n, n, n / 2)
+        d = ImageDraw.Draw(im)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        r = (x1 - x0) * 0.27
+        lw = int(S8 * 1.35)
+        if sym == "cross":
+            d.line((cx - r, cy - r, cx + r, cy + r), fill=col, width=lw)
+            d.line((cx - r, cy + r, cx + r, cy - r), fill=col, width=lw)
+        elif sym == "circle":
+            d.ellipse((cx - r * 1.08, cy - r * 1.08, cx + r * 1.08, cy + r * 1.08), outline=col, width=lw)
+        elif sym == "triangle":
+            rr = r * 1.2
+            pts = [(cx, cy - rr), (cx + rr * 0.95, cy + rr * 0.62), (cx - rr * 0.95, cy + rr * 0.62)]
+            d.line(pts + [pts[0], pts[1]], fill=col, width=lw, joint="curve")
+        else:
+            rr = r * 0.95
+            d.rectangle((cx - rr, cy - rr, cx + rr, cy + rr), outline=col, width=lw)
+        finish(im, f"btn_{sym}")
+
+    # START / SELECT pills
+    font = ImageFont.truetype(str(GAME / "18869_HELVETICABLK.TTF"), int(5.2 * S8))
+    for word in ("START", "SELECT", "R"):
+        tw = font.getlength(word) / S8
+        w = int(tw + 9)
+        im, (x0, y0, x1, y1) = face(w, n - 2, (n - 2) / 2)
+        d = ImageDraw.Draw(im)
+        bb = d.textbbox((0, 0), word, font=font)
+        d.text(((x0 + x1) / 2 - (bb[2] + bb[0]) / 2, (y0 + y1) / 2 - (bb[3] + bb[1]) / 2), word, font=font, fill=(235, 235, 235, 255))
+        finish(im, f"btn_{word.lower()}")
+
+    # d-pad: solid grey cross with a dark outline, the active arms lit white with a small arrow
+    for which in ("lr", "ud"):
+        W = n * S8
+        im = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        a = W * 0.38
+        c = W / 2
+        e = S8 * 0.6
+        def cross(grow, fill):
+            d.rounded_rectangle((c - a / 2 - grow, e - grow, c + a / 2 + grow, W - e + grow), S8 * 1.4, fill=fill)
+            d.rounded_rectangle((e - grow, c - a / 2 - grow, W - e + grow, c + a / 2 + grow), S8 * 1.4, fill=fill)
+        cross(S8 * 0.9, (25, 25, 28, 255))
+        cross(0, (120, 120, 126, 255))
+        g = S8 * 0.7
+        arms = {"u": (c - a / 2 + g, e + g, c + a / 2 - g, c - a / 2), "d": (c - a / 2 + g, c + a / 2, c + a / 2 - g, W - e - g),
+                "l": (e + g, c - a / 2 + g, c - a / 2, c + a / 2 - g), "r": (c + a / 2, c - a / 2 + g, W - e - g, c + a / 2 - g)}
+        for k, b in arms.items():
+            if (k in "lr") == (which == "lr"):
+                d.rounded_rectangle(b, S8 * 0.8, fill=(240, 240, 240, 255))
+                bx, by = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+                t = S8 * 1.5
+                tri = {"u": [(bx, by - t), (bx - t, by + t * 0.7), (bx + t, by + t * 0.7)],
+                       "d": [(bx, by + t), (bx - t, by - t * 0.7), (bx + t, by - t * 0.7)],
+                       "l": [(bx - t, by), (bx + t * 0.7, by - t), (bx + t * 0.7, by + t)],
+                       "r": [(bx + t, by), (bx - t * 0.7, by - t), (bx - t * 0.7, by + t)]}[k]
+                d.polygon(tri, fill=(70, 70, 76, 255))
+        finish(im, f"btn_dpad_{which}")
+
+
+def main(labels=None):
+    labels = labels or sys.argv[1:] or [p.stem for p in TL.glob("*.tl")]
+    imgs, vos, ambs = set(), set(), set()
+    for label in labels:
+        for line in (TL / f"{label}.tl").read_text().splitlines():
+            f = line.split(" ")
+            if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:")):
+                imgs.add(f[2].replace("%20", " "))
+            elif f[0] == "SCENE" and f[2] != "-":
+                vos.add(f[2])
+            elif f[0] == "AMB" and f[2] == "play":
+                ambs.add(f[3].replace("%20", " "))
+    videos = sorted(GAME.glob("*.webm"))
+    # progress weights: an image ~1, an mp3 ~3, a cutscene ~80 (x264 slow preset dominates the whole run)
+    total = len(imgs) + 3 * (len(vos) + len(ambs)) + 80 * len(videos) + 60
+    done = [0]
+
+    def tick(w, msg):
+        done[0] += w
+        if PROGRESS:
+            PROGRESS(min(done[0], total), total, msg)
+    load_crops()
+    for r in sorted(imgs):
+        conv_image(r); tick(1, f"Image {Path(r).name}")
+    save_crops()
+    for r in sorted(vos):
+        conv_audio(r); tick(3, f"Scene audio {Path(r).name}")
+    for r in sorted(ambs):
+        conv_audio(r, mono=True); tick(3, f"Ambience {Path(r).name}")
+    for r in ["gui/textbox.png", "gui/namebox.png", "gui/choice_window.png"]:
+        conv_image(r)
+    manifest = []
+    for rel, name in GUI_ITEMS:
+        conv_gui(rel, name, manifest)
+    conv_buttons(manifest)
+    (OUT / "gui" / "gui.txt").write_text("\n".join(manifest) + "\n")
+    for n in SFX + ["menu_piano"]:
+        conv_audio(f"audio/{n}.mp3")
+    tick(10, "Menus and buttons")
+    for v in videos:
+        if PROGRESS:
+            PROGRESS(done[0], total, f"Cutscene {v.stem} (this takes a while)")
+        conv_video(v); tick(80, f"Cutscene {v.stem}")
+    conv_endings()
+    conv_about()
+    conv_newmessage(); tick(20, "New-message animation")
+    conv_c9t(); tick(20, "Packing textures")
+    fonts = OUT / "fonts"
+    fonts.mkdir(parents=True, exist_ok=True)
+    bake(GAME / "handwriting2.ttf", 13, fonts / "dialogue")
+    # Text Size option (Medium, Large): sizes chosen so every line still wraps to <= 3 lines at the 350 px width
+    bake(GAME / "handwriting2.ttf", 15, fonts / "dialogue_1")
+    bake(GAME / "handwriting2.ttf", 16, fonts / "dialogue_2")
+    bake(GAME / "HELVETICA_EXTRA_COMPRESSED.TTF", 19, fonts / "name")
+    bake(GAME / "HELVETICA_LT_NARROW.TTF", 15, fonts / "choice")
+    bake(GAME / "HELVETICA_LT_NARROW.TTF", 16, fonts / "choice_1")
+    bake(GAME / "HELVETICA_LT_NARROW.TTF", 17, fonts / "choice_2")
+    bake(GAME / "FUTURA.TTF", 15, fonts / "ui")
+    bake(GAME / "FUTURA.TTF", 11, fonts / "ui_small")
+    bake(GAME / "texting2007.ttf", 12, fonts / "texting")
+    bake(GAME / "joystix monospace.ttf", 12, fonts / "joystix")
+    import shutil
+    (OUT / "tl").mkdir(parents=True, exist_ok=True)
+    for label in labels:
+        shutil.copy(TL / f"{label}.tl", OUT / "tl")
+    shutil.copy(TL / "menus.txt", OUT / "tl")
+    print(f"{len(labels)} scenes: {len(imgs)} images, {len(vos)} vo, {len(ambs)} ambience -> {OUT}")
+
+
+if __name__ == "__main__":
+    main()

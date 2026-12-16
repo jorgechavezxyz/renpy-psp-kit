@@ -1,0 +1,2269 @@
+/* Class of '09 runtime: the whole game (menus, scenes, cutscenes, saves, endings tracker) on SDL2 + mpg123 + pl_mpeg.
+ *
+ * Desktop: player <assets_dir> [label] [--shots t1,t2,...] [--scenetest]
+ *          (no label = boot like the game: logo splash, main menu)
+ * PSP:     assets next to EBOOT.PBP. A file named "scenetest" there runs the every-scene load/memory test instead.
+ *
+ * All Ren'Py semantics were resolved offline (tools/extract.py -> .tl timelines); here we interpolate keyframes and
+ * draw quads. Scene clock = audio-device time (see PLAN.md "Timing model").
+ *
+ * PSP notes (why things are the way they are):
+ *  - textures are padded to powers of two and capped at 512x512, so images arrive cropped to their visible box
+ *    (images/crop.txt) and opaque ones are uploaded as 16-bit 565;
+ *  - the SDL2 PSP renderer takes BGR565, not RGB565: we pick the 565 order the renderer lists, else SDL converts
+ *    every upload in software (~30 ms per video frame);
+ *  - textures are cached across scenes with a byte budget, so consecutive scenes sharing a background don't reload;
+ *  - buttons are read with sceCtrl directly (SDL's PSP controller mapping is not something to rely on).
+ */
+#include <SDL.h>
+#include <mpg123.h>
+#include <stdio.h>
+#include <dirent.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdarg.h>
+#include <ctype.h>
+#include <time.h>
+#include <sys/stat.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#define PL_MPEG_IMPLEMENTATION
+#include "pl_mpeg.h"
+#ifdef __PSP__
+#include "psp_avc.h"
+#include <malloc.h>
+#endif
+#ifdef __PSP__
+#include <pspkernel.h>
+#include <psppower.h>
+#include <pspctrl.h>
+#include <pspdisplay.h>
+#include <pspge.h>
+#include <malloc.h>
+PSP_HEAP_SIZE_KB(-1024); /* all free RAM minus 1 MB for the system */
+#endif
+
+#define SCREEN_W 480
+#define SCREEN_H 272
+#define VS 0.25f /* virtual (1920x1080) -> screen */
+#define Y_OFF 1
+#define RATE 44100
+/* say-screen layout, measured from Ren'Py reference frames (1080p values / 4) */
+#define NAME_X 90
+#define NAME_Y 189
+#define DLG_X 80
+#define DLG_Y 214
+#define DLG_W 286
+#define DLG_PITCH 15
+#define TEX_BUDGET (2 * 1024 * 1024) /* cached scene textures kept beyond the current scene's own */
+
+static char g_assets[512];
+static FILE *g_log;
+
+static void logf_(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vfprintf(g_log ? g_log : stderr, fmt, ap);
+    va_end(ap);
+    if (g_log) {
+        fflush(g_log);
+#ifdef __PSP__
+        /* a crash powers the PSP off before the memory stick's directory is updated: close, sync, reopen, so every
+         * line survives (logging is rare, a few lines per scene) */
+        fclose(g_log); sceIoSync("ms0:", 0); g_log = fopen("player.log", "a");
+#endif
+    }
+}
+#ifdef __PSP__
+static volatile int pw_req, pw_ack, pw_resumed, pw_timeout; /* PSP sleep handshake, see power_cb */
+#endif
+static void die(const char *fmt, ...) __attribute__((noreturn));
+static int script_state(void); static int script_sel(void);
+static void die(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vfprintf(g_log ? g_log : stderr, fmt, ap); va_end(ap);
+    if (g_log) fflush(g_log);
+    exit(1);
+}
+static double now_s(void) { return SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
+
+/* original game-relative path -> converted asset path (mirror of tools/assets.py out_name) */
+static void asset_rel(char *out, size_t n, const char *rel) {
+    size_t k = 0;
+    for (const char *s = rel; *s && k < n - 6; s++) {
+        if (s[0] == '%' && s[1] == '2' && s[2] == '0') { out[k++] = '_'; s += 2; continue; }
+        out[k++] = *s == ' ' ? '_' : (char)tolower((unsigned char)*s);
+    }
+    out[k] = 0;
+    char *dot = strrchr(out, '.');
+    if (dot && (!strcmp(dot, ".jpg") || !strcmp(dot, ".jpeg") || !strcmp(dot, ".webp"))) strcpy(dot, ".png");
+}
+static void asset_path(char *out, size_t n, const char *rel) {
+    char r[400]; asset_rel(r, sizeof r, rel);
+    snprintf(out, n, "%s/%s", g_assets, r);
+}
+static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
+
+/* ================================================================ input */
+enum { B_UP, B_DOWN, B_LEFT, B_RIGHT, B_OK, B_BACK, B_START, B_SELECT, B_L, B_R, B_TRI, NB };
+static int pressed[NB], held[NB], quit_req, script_held[NB];
+static double held_since[NB], repeat_at[NB];
+static void script_step(void);
+
+static void input_poll(void) {
+    int cur[NB] = {0};
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) quit_req = 1;
+#ifdef __PSP__
+    SceCtrlData pad;
+    sceCtrlPeekBufferPositive(&pad, 1);
+    unsigned b = pad.Buttons;
+    cur[B_UP] = !!(b & PSP_CTRL_UP); cur[B_DOWN] = !!(b & PSP_CTRL_DOWN);
+    cur[B_LEFT] = !!(b & PSP_CTRL_LEFT); cur[B_RIGHT] = !!(b & PSP_CTRL_RIGHT);
+    cur[B_OK] = !!(b & PSP_CTRL_CROSS); cur[B_BACK] = !!(b & PSP_CTRL_CIRCLE);
+    cur[B_START] = !!(b & PSP_CTRL_START); cur[B_SELECT] = !!(b & PSP_CTRL_SELECT);
+    cur[B_L] = !!(b & PSP_CTRL_LTRIGGER); cur[B_R] = !!(b & PSP_CTRL_RTRIGGER); cur[B_TRI] = !!(b & PSP_CTRL_TRIANGLE);
+    /* analog stick doubles as the D-pad in menus */
+    if (pad.Ly < 40) cur[B_UP] = 1;
+    if (pad.Ly > 215) cur[B_DOWN] = 1;
+#else
+    const Uint8 *k = SDL_GetKeyboardState(NULL);
+    cur[B_UP] = k[SDL_SCANCODE_UP]; cur[B_DOWN] = k[SDL_SCANCODE_DOWN];
+    cur[B_LEFT] = k[SDL_SCANCODE_LEFT]; cur[B_RIGHT] = k[SDL_SCANCODE_RIGHT];
+    cur[B_OK] = k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_SPACE] || k[SDL_SCANCODE_X];
+    cur[B_BACK] = k[SDL_SCANCODE_BACKSPACE] || k[SDL_SCANCODE_Z];
+    cur[B_START] = k[SDL_SCANCODE_ESCAPE]; cur[B_SELECT] = k[SDL_SCANCODE_TAB];
+    cur[B_L] = k[SDL_SCANCODE_Q]; cur[B_R] = k[SDL_SCANCODE_W]; cur[B_TRI] = k[SDL_SCANCODE_C];
+#endif
+    double t = now_s();
+    for (int i = 0; i < NB; i++) {
+        pressed[i] = cur[i] && !held[i];
+        if (pressed[i]) { held_since[i] = t; repeat_at[i] = t + 0.35; }
+        /* auto-repeat for directions */
+        if (cur[i] && held[i] && i <= B_RIGHT && t >= repeat_at[i]) { pressed[i] = 1; repeat_at[i] = t + 0.09; }
+        held[i] = cur[i];
+    }
+    script_step();
+    for (int i = 0; i < NB; i++) held[i] |= script_held[i];
+}
+
+/* ---- scripted input for automated UI tests (file "inputscript.txt"; desktop: --script FILE)
+ *   wait <seconds> | press <OK|BACK|START|SELECT|UP|DOWN|LEFT|RIGHT|L|R> | shot <name> | log <text> | quit */
+static FILE *script_f;
+static double script_wait_until;
+static char script_shot[64];
+static const char *BN[NB] = {"UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK", "START", "SELECT", "L", "R", "TRI"};
+static void logf_(const char *fmt, ...);
+static void script_step(void) {
+    if (!script_f) return;
+    double t = SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
+    if (t < script_wait_until) return;
+    char line[128];
+    while (fgets(line, sizeof line, script_f)) {
+        char cmd[16], arg[64] = "";
+        if (sscanf(line, "%15s %63s", cmd, arg) < 1 || cmd[0] == '#') continue;
+        if (!strcmp(cmd, "wait")) { script_wait_until = t + atof(arg); return; }
+        if (!strcmp(cmd, "press")) { for (int i = 0; i < NB; i++) if (!strcmp(arg, BN[i])) pressed[i] = 1; script_wait_until = t + 0.05; return; }
+        if (!strcmp(cmd, "hold") || !strcmp(cmd, "release")) { for (int i = 0; i < NB; i++) if (!strcmp(arg, BN[i])) script_held[i] = cmd[0] == 'h'; continue; }
+        if (!strcmp(cmd, "shot")) { snprintf(script_shot, sizeof script_shot, "%s", arg); return; }
+        if (!strcmp(cmd, "log")) { logf_("SCRIPT state %d sel %d: %s", script_state(), script_sel(), line + 4); continue; }
+        if (!strcmp(cmd, "quit")) { quit_req = 1; return; }
+#ifdef __PSP__
+        if (!strcmp(cmd, "sleep")) { pw_resumed = 1; pw_req = 1; return; } /* test: park + resume as around PSP sleep */
+#endif
+    }
+    fclose(script_f); script_f = NULL; memset(script_held, 0, sizeof script_held);
+}
+
+/* ================================================================ audio */
+enum { S_VO, S_AMB, S_MOV, S_BGM, S_SFX, NS };
+typedef struct {
+    mpg123_handle *mh;
+    int channels, loop, active, pending; /* pending: opened, waits for a VOSEEK to start */
+    float gain, target, step;            /* fades (per sample) */
+    char path[256]; int reopens;          /* for reopening after a read error (file handles die across PSP sleep) */
+} Stream;
+
+static Stream st[NS];
+static volatile Sint64 clock_frames; /* scene clock, advances only while a scene plays */
+static volatile int clock_run, game_paused;
+static float vol_scene = 1.0f, vol_ui = 1.0f;
+static SDL_AudioDeviceID audio_dev;
+
+static int stream_open(Stream *s, const char *path, int loop) {
+    int err;
+    if (!s->mh) s->mh = mpg123_new(NULL, &err);
+    mpg123_close(s->mh);
+    mpg123_format_none(s->mh);
+    mpg123_format(s->mh, RATE, MPG123_MONO | MPG123_STEREO, MPG123_ENC_SIGNED_16);
+    s->active = 0; s->pending = 0;
+    if (mpg123_open(s->mh, path) != MPG123_OK) { logf_("mpg123_open %s failed\n", path); return -1; }
+    if (s->path != path) snprintf(s->path, sizeof s->path, "%s", path);
+    s->reopens = 0;
+    long rate; int enc;
+    if (mpg123_getformat(s->mh, &rate, &s->channels, &enc) != MPG123_OK || s->channels < 1 || s->channels > 2) {
+        logf_("mp3 %s: unreadable format\n", path); mpg123_close(s->mh); return -1;
+    }
+    s->loop = loop; s->active = 1; s->gain = s->target = 1; s->step = 0;
+    return 0;
+}
+
+static int stream_read(Stream *s, Sint16 *out, int frames) {
+    static Sint16 tmp[4096 * 2];
+    int total = 0, empty = 0;
+    while (total < frames && s->active) {
+        if (empty > 2) { s->active = 0; break; } /* dead file (bad mp3, card gone after sleep): stop, never spin */
+        int want = frames - total; if (want > 4096) want = 4096;
+        size_t bytes = 0;
+        int r = mpg123_read(s->mh, (unsigned char *)tmp, (size_t)want * s->channels * 2, &bytes);
+        int got = (int)(bytes / (2 * s->channels));
+        for (int i = 0; i < got; i++) {
+            Sint16 l = tmp[i * s->channels], rr = s->channels == 2 ? tmp[i * 2 + 1] : l;
+            out[(total + i) * 2] = l; out[(total + i) * 2 + 1] = rr;
+        }
+        total += got;
+        if (r != MPG123_DONE && r != MPG123_OK && r != MPG123_NEW_FORMAT && got == 0 && s->reopens < 3) {
+            /* read error, e.g. after the PSP slept: reopen the file and continue at the same sample */
+            off_t pos = mpg123_tell(s->mh);
+            int loop = s->loop, reopens = s->reopens + 1; float g = s->gain, tg = s->target, sp = s->step; int pend = s->pending;
+            if (stream_open(s, s->path, loop) == 0) {
+                if (pos > 0) mpg123_seek(s->mh, pos, SEEK_SET);
+                s->gain = g; s->target = tg; s->step = sp; s->pending = pend; s->reopens = reopens;
+                continue;
+            }
+        }
+        if (got > 0) { s->reopens = 0; empty = 0; } else empty++;
+        if (r == MPG123_DONE || (r != MPG123_OK && r != MPG123_NEW_FORMAT && got == 0)) {
+            if (s->loop) mpg123_seek(s->mh, 0, SEEK_SET); else s->active = 0;
+        }
+    }
+    return total;
+}
+
+static void audio_cb(void *ud, Uint8 *stream, int len);
+static int audio_open(void) {
+    SDL_AudioSpec want = {0}, have;
+    want.freq = RATE; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024; want.callback = audio_cb;
+    audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!audio_dev) return -1;
+    SDL_PauseAudioDevice(audio_dev, 0);
+    return 0;
+}
+static volatile unsigned audio_calls; /* for the post-sleep trace */
+static void audio_cb(void *ud, Uint8 *stream, int len) {
+    audio_calls++;
+    (void)ud;
+    static Sint16 buf[8192 * 2];
+    static float mix[8192 * 2];
+    memset(stream, 0, len);
+    int frames = len / 4; if (frames > 8192) frames = 8192;
+    memset(mix, 0, sizeof(float) * frames * 2);
+    for (int s = 0; s < NS; s++) {
+        Stream *x = &st[s];
+        if (!x->active || x->pending) continue;
+        if (game_paused && (s == S_VO || s == S_AMB || s == S_MOV)) continue;
+        int n = stream_read(x, buf, frames);
+        float v = (s == S_SFX) ? vol_ui : vol_scene;
+        for (int i = 0; i < n; i++) {
+            if (x->step != 0) {
+                x->gain += x->step;
+                if ((x->step > 0 && x->gain >= x->target) || (x->step < 0 && x->gain <= x->target)) {
+                    x->gain = x->target; x->step = 0;
+                    if (x->gain <= 0) { x->active = 0; break; }
+                }
+            }
+            float g = v * x->gain;
+            mix[i * 2] += buf[i * 2] * g; mix[i * 2 + 1] += buf[i * 2 + 1] * g;
+        }
+    }
+    Sint16 *o = (Sint16 *)stream;
+    for (int i = 0; i < frames * 2; i++) { float m = mix[i]; o[i] = (Sint16)(m > 32767 ? 32767 : m < -32768 ? -32768 : m); }
+    if (clock_run && !game_paused) clock_frames += frames;
+}
+
+static void snd_play(int s, const char *rel, int loop, float fadein) {
+    char p[512]; asset_path(p, sizeof p, rel);
+    SDL_LockAudioDevice(audio_dev);
+    if (stream_open(&st[s], p, loop) == 0 && fadein > 0) { st[s].gain = 0; st[s].target = 1; st[s].step = 1.0f / (fadein * RATE); }
+    SDL_UnlockAudioDevice(audio_dev);
+}
+static void snd_stop(int s, float fadeout) {
+    SDL_LockAudioDevice(audio_dev);
+    if (fadeout > 0 && st[s].active && st[s].gain > 0) { st[s].target = 0; st[s].step = -st[s].gain / (fadeout * RATE); }
+    else { st[s].active = 0; st[s].pending = 0; }
+    SDL_UnlockAudioDevice(audio_dev);
+}
+static void sfx(const char *name) { char r[128]; snprintf(r, sizeof r, "audio/%s.mp3", name); snd_play(S_SFX, r, 0, 0); }
+
+/* ================================================================ textures */
+static SDL_Renderer *ren;
+static Uint32 fmt565 = SDL_PIXELFORMAT_RGB565;
+
+typedef struct { char path[128]; SDL_Texture *tex; int tw, th, bytes, stamp, keep; } TexEnt;
+#define MAXTEX 192
+static TexEnt texc[MAXTEX];
+static int tex_stamp;
+static long tex_bytes_total, tex_bytes_peak;
+
+static int p2(int n) { int v = 1; while (v < n) v <<= 1; return v; }
+
+static SDL_Texture *tex_create(const unsigned char *px, int w, int h, int *bytes) {
+    /* opaque -> 565 (half the memory, faster to draw) */
+    int opaque = 1;
+    for (int i = 3; i < w * h * 4; i += 4) if (px[i] != 255) { opaque = 0; break; }
+    SDL_Texture *t;
+    if (opaque) {
+        t = SDL_CreateTexture(ren, fmt565, SDL_TEXTUREACCESS_STATIC, w, h);
+        Uint16 *c = malloc((size_t)w * h * 2);
+        int bgr = fmt565 == SDL_PIXELFORMAT_BGR565;
+        for (int i = 0; i < w * h; i++) {
+            int r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+            c[i] = bgr ? (Uint16)(((b >> 3) << 11) | ((g >> 2) << 5) | (r >> 3)) : (Uint16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+        SDL_UpdateTexture(t, NULL, c, w * 2);
+        free(c);
+        *bytes = p2(w) * p2(h) * 2;
+    } else {
+        t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, w, h);
+        SDL_UpdateTexture(t, NULL, px, w * 4);
+        *bytes = p2(w) * p2(h) * 4;
+    }
+    if (!t) {
+#ifdef __PSP__
+        struct mallinfo mi = mallinfo();
+        die("texture %dx%d: %s (textures %ld KB, heap in use %d KB, max free block %d KB)\n", w, h, SDL_GetError(),
+            tex_bytes_total / 1024, mi.uordblks / 1024, (int)(sceKernelMaxFreeMemSize() / 1024));
+#else
+        die("texture %dx%d: %s\n", w, h, SDL_GetError());
+#endif
+    }
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    return t;
+}
+
+static double t_decode, t_upload;
+static int pf_hits; /* images a scene load took from the preloader */
+#include <lz4frame.h>
+/* ---- background preload: a low-priority thread reads + unpacks the next scene's .c9t files (file read and LZ4
+ * were ~all of a 0.3-0.9 s scene load on the PSP); c9t_load then only uploads. Raw pixels held here are capped. */
+#define NPF 32
+#define PF_CAP (3 * 1024 * 1024)
+typedef struct { char path[520]; unsigned char *raw; size_t rawn; int w, h, fmt, st, drop; } Pf; /* st 0 free 1 queued 2 busy 3 ready 4 failed */
+static Pf pf[NPF];
+static SDL_mutex *pf_mx; static SDL_sem *pf_sem; static size_t pf_bytes; static volatile int pf_quit, pf_pause, pf_busy;
+static int pf_read(const char *p, unsigned char **raw, size_t *rawn, int *w, int *h, int *fmt) {
+    FILE *f = fopen(p, "rb"); if (!f) return -1;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *z = sz >= 16 ? malloc(sz) : NULL;
+    if (!z || fread(z, 1, sz, f) != (size_t)sz || memcmp(z, "C9T1", 4)) { fclose(f); free(z); return -1; }
+    fclose(f);
+    Uint32 hd[3]; memcpy(hd, z + 4, 12);
+    *w = hd[0]; *h = hd[1]; *fmt = hd[2];
+    *rawn = (size_t)*w * *h * (*fmt ? 4 : 2);
+    *raw = malloc(*rawn);
+    LZ4F_dctx *dc; LZ4F_createDecompressionContext(&dc, LZ4F_VERSION);
+    size_t dstn = *rawn, srcn = sz - 16;
+    size_t r = *raw ? LZ4F_decompress(dc, *raw, &dstn, z + 16, &srcn, NULL) : 1;
+    LZ4F_freeDecompressionContext(dc); free(z);
+    if (!*raw || LZ4F_isError(r) || dstn != *rawn) { free(*raw); *raw = NULL; return -1; }
+    return 0;
+}
+static int pf_worker(void *ud) {
+    (void)ud;
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    while (!pf_quit) {
+        SDL_SemWait(pf_sem);
+        for (;;) {
+            SDL_LockMutex(pf_mx);
+            Pf *e = NULL;
+            if (!pf_pause) for (int i = 0; i < NPF; i++) if (pf[i].st == 1) { e = &pf[i]; break; }
+            if (e && pf_bytes >= PF_CAP) { e->st = 4; SDL_UnlockMutex(pf_mx); continue; } /* over the cap: leave it to the load */
+            if (e) { e->st = 2; e->drop = 0; pf_busy = 1; }
+            SDL_UnlockMutex(pf_mx);
+            if (!e || pf_quit) break;
+            unsigned char *raw = NULL; size_t rawn = 0; int w, h, fmt;
+            int ok = pf_read(e->path, &raw, &rawn, &w, &h, &fmt) == 0;
+            SDL_LockMutex(pf_mx);
+            if (ok && e->drop) { free(raw); e->st = 0; } /* cleared while it was being read */
+            else if (ok) { e->raw = raw; e->rawn = rawn; e->w = w; e->h = h; e->fmt = fmt; e->st = 3; pf_bytes += rawn; }
+            else e->st = 4;
+            pf_busy = 0;
+            SDL_UnlockMutex(pf_mx);
+        }
+    }
+    return 0;
+}
+static void pf_init(void) {
+    pf_mx = SDL_CreateMutex(); pf_sem = SDL_CreateSemaphore(0);
+    SDL_Thread *th = SDL_CreateThread(pf_worker, "preload", NULL);
+    if (th) SDL_DetachThread(th);
+}
+/* queue a .c9t path (main thread) */
+static void pf_queue(const char *c9t) {
+    if (!pf_mx) return;
+    SDL_LockMutex(pf_mx);
+    int ok = pf_bytes < PF_CAP;
+    Pf *fr = NULL;
+    for (int i = 0; i < NPF && ok; i++) {
+        if (pf[i].st && !strcmp(pf[i].path, c9t)) ok = 0;
+        if (!pf[i].st && !fr) fr = &pf[i];
+    }
+    if (ok && fr) { snprintf(fr->path, sizeof fr->path, "%s", c9t); fr->st = 1; SDL_SemPost(pf_sem); }
+    SDL_UnlockMutex(pf_mx);
+}
+/* take a preloaded image (waits if it is being read right now); 0 if not preloaded */
+static int pf_take(const char *c9t, unsigned char **raw, size_t *rawn, int *w, int *h, int *fmt) {
+    if (!pf_mx) return 0;
+    for (;;) {
+        SDL_LockMutex(pf_mx);
+        Pf *e = NULL;
+        for (int i = 0; i < NPF; i++) if (pf[i].st && !strcmp(pf[i].path, c9t)) { e = &pf[i]; break; }
+        if (!e || e->st == 1 || e->st == 4) { if (e) { e->st = 0; } SDL_UnlockMutex(pf_mx); return 0; } /* not started: read it here */
+        if (e->st == 3) {
+            *raw = e->raw; *rawn = e->rawn; *w = e->w; *h = e->h; *fmt = e->fmt;
+            pf_bytes -= e->rawn; e->raw = NULL; e->st = 0;
+            SDL_UnlockMutex(pf_mx); return 1;
+        }
+        SDL_UnlockMutex(pf_mx);
+        SDL_Delay(2); /* busy: being read */
+    }
+}
+/* drop whatever the new scene did not use (main thread, after a scene load) */
+static void pf_clear(void) {
+    if (!pf_mx) return;
+    SDL_LockMutex(pf_mx);
+    for (int i = 0; i < NPF; i++) if (pf[i].st == 2) pf[i].drop = 1;
+    for (int i = 0; i < NPF; i++) if (pf[i].st == 1 || pf[i].st == 3 || pf[i].st == 4) {
+        if (pf[i].st == 3) { pf_bytes -= pf[i].rawn; free(pf[i].raw); pf[i].raw = NULL; }
+        pf[i].st = 0;
+    }
+    SDL_UnlockMutex(pf_mx);
+}
+
+/* .c9t: pre-decoded pixels (tools/assets.py conv_c9t). Returns texture or NULL if no .c9t next to the png. */
+static SDL_Texture *c9t_load(const char *png, int *w, int *h, int *bytes) {
+    char p[520]; size_t n = strlen(png);
+    if (n < 4 || n + 1 > sizeof p) return NULL;
+    memcpy(p, png, n - 3); strcpy(p + n - 3, "c9t");
+    unsigned char *raw; size_t rawn; int fmt;
+    if (pf_take(p, &raw, &rawn, w, h, &fmt)) pf_hits++;
+    else {
+        FILE *f = fopen(p, "rb"); if (!f) return NULL; fclose(f);
+        if (pf_read(p, &raw, &rawn, w, h, &fmt) != 0) { logf_("c9t %s: bad data\n", p); return NULL; }
+    }
+    t_decode += 0; /* (decode time counted by caller) */
+    double t0 = now_s();
+    SDL_Texture *t;
+    if (fmt == 0) {
+        if (fmt565 != SDL_PIXELFORMAT_BGR565) { /* desktop: swap to RGB565 */
+            Uint16 *c = (Uint16 *)raw;
+            for (size_t i = 0; i < rawn / 2; i++) c[i] = (Uint16)((c[i] >> 11) | (c[i] & 0x07E0) | (c[i] << 11));
+        }
+        t = SDL_CreateTexture(ren, fmt565, SDL_TEXTUREACCESS_STATIC, *w, *h);
+        if (t) SDL_UpdateTexture(t, NULL, raw, *w * 2);
+        *bytes = p2(*w) * p2(*h) * 2;
+    } else {
+        t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STATIC, *w, *h);
+        if (t) SDL_UpdateTexture(t, NULL, raw, *w * 4);
+        *bytes = p2(*w) * p2(*h) * 4;
+    }
+    if (t) SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    t_upload += now_s() - t0;
+    free(raw);
+    if (!t) die("texture %dx%d: %s\n", *w, *h, SDL_GetError());
+    return t;
+}
+/* load (or reuse) a texture; path is the full file path */
+static TexEnt *tex_get(const char *path) {
+    TexEnt *freeslot = NULL;
+    for (int i = 0; i < MAXTEX; i++) {
+        if (texc[i].tex && !strcmp(texc[i].path, path)) { texc[i].stamp = tex_stamp; return &texc[i]; }
+        if (!texc[i].tex && !freeslot) freeslot = &texc[i];
+    }
+    if (!freeslot) die("texture cache full\n");
+    int w, h, n;
+    double td0 = now_s();
+    {
+        int bytes; SDL_Texture *t = c9t_load(path, &w, &h, &bytes);
+        if (t) {
+            TexEnt *e = freeslot;
+            snprintf(e->path, sizeof e->path, "%s", path);
+            e->tex = t; e->bytes = bytes; e->tw = w; e->th = h; e->stamp = tex_stamp; e->keep = 0;
+            tex_bytes_total += e->bytes;
+            if (tex_bytes_total > tex_bytes_peak) tex_bytes_peak = tex_bytes_total;
+            t_decode += now_s() - td0;
+            return e;
+        }
+    }
+    unsigned char *px = stbi_load(path, &w, &h, &n, 4);
+    t_decode += now_s() - td0;
+    if (!px) { logf_("image %s: %s\n", path, stbi_failure_reason()); return NULL; }
+    TexEnt *e = freeslot;
+    snprintf(e->path, sizeof e->path, "%s", path);
+    td0 = now_s();
+    e->tex = tex_create(px, w, h, &e->bytes);
+    t_upload += now_s() - td0;
+    e->tw = w; e->th = h; e->stamp = tex_stamp; e->keep = 0;
+    stbi_image_free(px);
+    tex_bytes_total += e->bytes;
+    if (tex_bytes_total > tex_bytes_peak) tex_bytes_peak = tex_bytes_total;
+    return e;
+}
+static void tex_free(TexEnt *e) { if (e && e->tex) { SDL_DestroyTexture(e->tex); tex_bytes_total -= e->bytes; e->tex = NULL; } }
+
+/* free least-recently-used textures not used by the current scene until the rest fits the budget */
+static void tex_trim(long budget) {
+    for (;;) {
+        long other = 0; TexEnt *old = NULL;
+        for (int i = 0; i < MAXTEX; i++) {
+            TexEnt *e = &texc[i];
+            if (!e->tex || e->keep || e->stamp == tex_stamp) continue;
+            other += e->bytes;
+            if (!old || e->stamp < old->stamp) old = e;
+        }
+        if (!old || other <= budget) return;
+        tex_free(old);
+    }
+}
+
+/* image crop table: visible box + full size, in 480x270-scale px (tools/assets.py conv_image) */
+typedef struct { char rel[96]; short x, y, w, h, fw, fh; } Crop;
+static Crop *crops; static int ncrops;
+static void crops_load(void) {
+    char p[512]; snprintf(p, sizeof p, "%s/images/crop.txt", g_assets);
+    FILE *f = fopen(p, "r"); if (!f) die("crop.txt missing\n");
+    char rel[96]; int v[6];
+    crops = calloc(400, sizeof(Crop));
+    while (ncrops < 400 && fscanf(f, "%95s %d %d %d %d %d %d", rel, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 7) {
+        Crop *c = &crops[ncrops++];
+        snprintf(c->rel, sizeof c->rel, "%s", rel);
+        c->x = v[0]; c->y = v[1]; c->w = v[2]; c->h = v[3]; c->fw = v[4]; c->fh = v[5];
+    }
+    fclose(f);
+}
+static const Crop *crop_find(const char *rel) { for (int i = 0; i < ncrops; i++) if (!strcmp(crops[i].rel, rel)) return &crops[i]; return NULL; }
+
+/* GUI images: cropped overlays with screen offsets (gui/gui.txt); loaded on demand, freed per screen */
+typedef struct { char name[32]; int x, y, w, h; TexEnt *te; } Gui;
+static Gui gui[48]; static int ngui;
+static void gui_manifest(void) {
+    char p[512]; snprintf(p, sizeof p, "%s/gui/gui.txt", g_assets);
+    FILE *f = fopen(p, "r"); if (!f) die("gui.txt missing\n");
+    while (ngui < 48 && fscanf(f, "%31s %d %d %d %d", gui[ngui].name, &gui[ngui].x, &gui[ngui].y, &gui[ngui].w, &gui[ngui].h) == 5) ngui++;
+    fclose(f);
+}
+static Gui *gui_get(const char *name) {
+    for (int i = 0; i < ngui; i++) if (!strcmp(gui[i].name, name)) {
+        Gui *g = &gui[i];
+        char p[512]; snprintf(p, sizeof p, "%s/gui/%s.png", g_assets, name);
+        /* the slot may have been freed and reused by another image: check it still holds ours */
+        if (!g->te || !g->te->tex || strcmp(g->te->path, p)) {
+            g->te = tex_get(p);
+            if (g->te) g->te->keep = 1;
+        }
+        return g;
+    }
+    die("gui %s unknown\n", name);
+    return NULL;
+}
+static void gui_release(const char *name) {
+    for (int i = 0; i < ngui; i++) if (!strcmp(gui[i].name, name) && gui[i].te) {
+        char p[512]; snprintf(p, sizeof p, "%s/gui/%s.png", g_assets, name);
+        if (gui[i].te->tex && !strcmp(gui[i].te->path, p)) tex_free(gui[i].te);
+        gui[i].te = NULL;
+    }
+}
+/* draw a gui image at its own offset (+dx,dy), alpha 0..1 */
+static void gui_draw(const char *name, float dx, float dy, float a) {
+    Gui *g = gui_get(name);
+    if (!g->te) return;
+    SDL_SetTextureAlphaMod(g->te->tex, (Uint8)(a * 255));
+    SDL_SetTextureColorMod(g->te->tex, 255, 255, 255);
+    SDL_FRect d = {g->x + dx, g->y + dy + Y_OFF, (float)g->w, (float)g->h};
+    SDL_RenderCopyF(ren, g->te->tex, NULL, &d);
+}
+
+/* ================================================================ fonts */
+typedef struct { short x, y, w, h, xo, yo, adv; } Glyph;
+typedef struct { SDL_Texture *tex; Glyph g[256]; Glyph ext[32]; int extcp[32], next; int line_h, ascent; } Font;
+
+static void font_load(Font *f, const char *name) {
+    char p[512];
+    snprintf(p, sizeof p, "%s/fonts/%s.png", g_assets, name);
+    TexEnt *te = tex_get(p);
+    if (!te) die("font %s missing\n", name);
+    te->keep = 1; f->tex = te->tex;
+    snprintf(p, sizeof p, "%s/fonts/%s.fnt", g_assets, name);
+    FILE *fp = fopen(p, "r");
+    if (!fp || fscanf(fp, "FONT %d %d", &f->line_h, &f->ascent) != 2) die("bad font %s\n", name);
+    int cp, v[7];
+    while (fscanf(fp, "%d %d %d %d %d %d %d %d", &cp, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) == 8) {
+        Glyph g = {v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
+        if (cp < 256) f->g[cp] = g;
+        else if (f->next < 32) { f->extcp[f->next] = cp; f->ext[f->next++] = g; }
+    }
+    fclose(fp);
+    if (!f->g['?'].adv) f->g['?'].adv = 4;
+}
+static const Glyph *glyph(const Font *f, int cp) {
+    if (cp >= 0 && cp < 256 && (f->g[cp].adv || f->g[cp].w)) return &f->g[cp];
+    for (int i = 0; i < f->next; i++) if (f->extcp[i] == cp) return &f->ext[i];
+    return &f->g['?'];
+}
+static int utf8_next(const char **s) {
+    const unsigned char *u = (const unsigned char *)*s;
+    int cp;
+    if (u[0] < 0x80) { cp = u[0]; *s += 1; }
+    else if ((u[0] & 0xE0) == 0xC0) { cp = ((u[0] & 0x1F) << 6) | (u[1] & 0x3F); *s += 2; }
+    else if ((u[0] & 0xF0) == 0xE0) { cp = ((u[0] & 0x0F) << 12) | ((u[1] & 0x3F) << 6) | (u[2] & 0x3F); *s += 3; }
+    else { cp = '?'; *s += 4; }
+    return cp;
+}
+static int text_w(const Font *f, const char *s, const char *end) {
+    int w = 0;
+    if (!end) end = s + strlen(s);
+    while (s < end && *s) w += glyph(f, utf8_next(&s))->adv;
+    return w;
+}
+static void text_draw(const Font *f, int x, int y, const char *s, const char *end, SDL_Color c, Uint8 a) {
+    if (!end) end = s + strlen(s);
+    SDL_SetTextureColorMod(f->tex, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(f->tex, a);
+    while (s < end && *s) {
+        const Glyph *g = glyph(f, utf8_next(&s));
+        if (g->w && g->h) {
+            SDL_Rect src = {g->x, g->y, g->w, g->h}, dst = {x + g->xo, y + g->yo, g->w, g->h};
+            SDL_RenderCopy(ren, f->tex, &src, &dst);
+        }
+        x += g->adv;
+    }
+}
+/* word wrap; returns number of lines (draw=0 only measures). Lines before `skip` are not drawn (scrolling). */
+static int text_wrap(const Font *f, int x, int y, int maxw, int line_h, const char *s, SDL_Color c, int draw, int skip, int maxlines) {
+    int lines = 0;
+    while (*s) {
+        const char *end = s, *brk = NULL;
+        while (*end && *end != '\n') {
+            const char *nx = end; utf8_next(&nx);
+            if (text_w(f, s, nx) > maxw) break;
+            if (*end == ' ') brk = end;
+            end = nx;
+        }
+        if (*end && *end != '\n' && brk) end = brk;
+        if (end == s && *s && *s != '\n') utf8_next(&end); /* a single over-wide glyph */
+        if (draw && lines >= skip && (maxlines <= 0 || lines - skip < maxlines))
+            text_draw(f, x, y + (lines - skip) * line_h, s, end, c, 255);
+        lines++;
+        s = end;
+        if (*s == '\n') s++;
+        else while (*s == ' ') s++;
+    }
+    return lines;
+}
+
+/* ================================================================ video (cutscenes, pl_mpeg + mpg123) */
+typedef struct {
+    plm_buffer_t *buf; plm_video_t *v;
+#ifdef __PSP__
+    AvcStream *hw; void *hwbuf; /* hardware H.264 path (video/NAME.pmf), else pl_mpeg on NAME.m1v */
+#endif
+    int open;
+    SDL_Texture *tex[2]; int cur, has_frame;
+    double fps, t_start; long next; int loop, ended, started;
+    char name[64]; int has_audio;
+} Video;
+
+static void yuv_lut_init(void);
+static void frame_to_565(plm_frame_t *f, Uint16 *dst, int pitch_px);
+
+#ifdef __PSP__
+static int hw_busy; /* the Media Engine decodes one stream at a time; a second video falls back to .m1v */
+static void *hw_owner; /* the Video holding the hardware stream, closed before exit */
+
+/* PSP sleep. The power callback (its own thread) asks the main loop to park the Media Engine decoder at a safe
+ * point and waits for that, up to 3 s; waking from sleep with the decoder set up crashed the console. After
+ * resume the main loop reloads the decoder and the cutscene continues from its GOP. */
+static int power_cb(int unk, int arg, void *common) {
+    (void)unk; (void)common;
+    if (arg & PSP_POWER_CB_SUSPENDING) {
+        pw_resumed = 0; pw_ack = 0; pw_req = 1;
+        for (int i = 0; i < 300 && !pw_ack; i++) sceKernelDelayThread(10000); /* scene loads take up to ~0.8 s */
+        pw_timeout = !pw_ack;
+    }
+    if (arg & PSP_POWER_CB_RESUME_COMPLETE) pw_resumed = 1;
+    return 0;
+}
+static int power_thread(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    int cb = sceKernelCreateCallback("c09 power", power_cb, NULL);
+    scePowerRegisterCallback(-1, cb);
+    sceKernelSleepThreadCB();
+    return 0;
+}
+static void power_init(void) {
+    int th = sceKernelCreateThread("c09 power", power_thread, 0x11, 0x1000, 0, NULL);
+    if (th >= 0) sceKernelStartThread(th, 0, NULL);
+}
+static void power_poll(void);
+/* crash guard: hwvideo.txt says "trying" while hardware video is unproven and "ok" once it has played. If the game
+ * starts and finds "trying", the last attempt crashed the console: hardware video stays off (delete the file to retry). */
+static int hw_state; /* 0 unknown, 1 trying, 2 ok, -1 disabled */
+static void hw_mark(const char *st) { FILE *f = fopen("hwvideo.txt", "w"); if (f) { fputs(st, f); fclose(f); } sceIoSync("ms0:", 0); }
+static void hw_guard_init(void) {
+    char b[16] = ""; FILE *f = fopen("hwvideo.txt", "r");
+    if (f) { if (!fgets(b, sizeof b, f)) b[0] = 0; fclose(f); }
+    if (!strncmp(b, "trying", 6) || !strncmp(b, "off", 3)) { hw_state = -1; hw_mark("off"); logf_("hardware video disabled (crash on a previous run); delete hwvideo.txt to retry\n"); }
+    else if (!strncmp(b, "ok", 2)) hw_state = 2;
+}
+#endif
+static int video_open(Video *vd, const char *webm_name, int loop) {
+    memset(vd, 0, sizeof *vd);
+    char base[128]; asset_rel(base, sizeof base, webm_name);
+    char *dot = strrchr(base, '.'); if (dot) *dot = 0;
+    snprintf(vd->name, sizeof vd->name, "%s", base);
+    char p[512];
+    int w = 0, h = 0;
+#ifdef __PSP__
+    snprintf(p, sizeof p, "%s/video/%s.pmf", g_assets, base);
+    if (hw_state >= 0 && !hw_busy && file_exists(p) && (vd->hwbuf = memalign(64, AVC_BUF_BYTES)) != NULL) {
+        if (hw_state == 0) { hw_state = 1; hw_mark("trying"); }
+        if ((vd->hw = avc_open(p)) != NULL) { hw_busy = 1; hw_owner = vd; vd->fps = 30000.0 / 1001.0; w = 480; h = 272; }
+        else { free(vd->hwbuf); vd->hwbuf = NULL; logf_("video %s: hardware decode failed, trying .m1v\n", base); }
+    }
+    if (!vd->hw)
+#endif
+    {
+        snprintf(p, sizeof p, "%s/video/%s.m1v", g_assets, base);
+        vd->buf = plm_buffer_create_with_filename(p);
+        if (!vd->buf) { logf_("video %s missing\n", p); return -1; }
+        vd->v = plm_video_create_with_buffer(vd->buf, 1);
+        vd->fps = plm_video_get_framerate(vd->v);
+        w = plm_video_get_width(vd->v); h = plm_video_get_height(vd->v);
+    }
+    vd->open = 1;
+    Uint32 vfmt = fmt565;
+#ifdef __PSP__
+    if (vd->hw) vfmt = SDL_PIXELFORMAT_ABGR8888; /* hardware decoder's default output */
+#endif
+    for (int i = 0; i < 2; i++) { vd->tex[i] = SDL_CreateTexture(ren, vfmt, SDL_TEXTUREACCESS_STREAMING, w, h); SDL_SetTextureBlendMode(vd->tex[i], SDL_BLENDMODE_BLEND); }
+    vd->loop = loop;
+    snprintf(p, sizeof p, "%s/video/%s.mp3", g_assets, base);
+    vd->has_audio = file_exists(p);
+    return 0;
+}
+static void video_close(Video *vd) {
+    if (vd->v) plm_video_destroy(vd->v);
+#ifdef __PSP__
+    if (vd->hw) { avc_close(vd->hw); hw_busy = 0; hw_owner = NULL; }
+    free(vd->hwbuf);
+#endif
+    for (int i = 0; i < 2; i++) if (vd->tex[i]) SDL_DestroyTexture(vd->tex[i]);
+    memset(vd, 0, sizeof *vd);
+}
+/* advance to video time vt (seconds); decodes and drops frames as needed, converts only the newest */
+#ifdef __PSP__
+static int wake_trace; /* frames after wake still to log */
+static void power_poll(void) {
+    static double retry_at;
+    if (!audio_dev && now_s() >= retry_at) { /* audio failed to come back after wake: keep trying (the clock runs on it) */
+        retry_at = now_s() + 2;
+        if (audio_open() == 0) logf_("audio reopened late\n");
+    }
+    if (wake_trace > 0) {
+        static unsigned last; static int n;
+        if (n++ % 10 == 0) logf_("wake trace: frame %d, state %d, audio callbacks +%u\n", n, script_state(), audio_calls - last);
+        last = audio_calls;
+        if (--wake_trace == 0) { n = 0; logf_("wake trace done\n"); }
+    }
+    if (!pw_req) return;
+    Video *vd = hw_owner;
+    if (vd && vd->hw) avc_suspend(vd->hw);
+    avc_global_finish();
+    /* go fully quiet before the console sleeps: no audio callback (it reads music/voice files from the card),
+     * no GPU work in flight, no open log file */
+    pf_pause = 1; /* the preloader must not be mid-read on the card either */
+    for (int i = 0; i < 100 && pf_busy; i++) sceKernelDelayThread(10000);
+    SDL_CloseAudioDevice(audio_dev); /* the audio thread and its hardware channel do not survive sleep: rebuilt on wake */
+    audio_dev = 0;
+    sceGeDrawSync(0);
+    sceDisplayWaitVblankStart();
+    logf_("sleep: decoder parked%s, audio closed\n", vd ? " (cutscene playing)" : "");
+    if (g_log) { fclose(g_log); g_log = NULL; }
+    sceIoSync("ms0:", 0);
+    pw_ack = 1;
+    while (!pw_resumed) sceKernelDelayThread(20000);
+    pw_req = 0;
+    sceKernelDelayThread(200000); /* let the memory stick come back before touching files */
+    pf_pause = 0; if (pf_sem) SDL_SemPost(pf_sem);
+    g_log = fopen("player.log", "a");
+    logf_("wake%s\n", pw_timeout ? " (sleep came before the decoder was parked)" : "");
+    int ar = -1;
+    for (int i = 0; i < 10 && (ar = audio_open()) != 0; i++) sceKernelDelayThread(100000);
+    logf_("wake: audio reopened %s\n", ar == 0 ? "ok" : SDL_GetError());
+    wake_trace = 90;
+    if (vd && vd->hw) {
+        int r = avc_resume(vd->hw, (int)vd->next);
+        if (r < 0) vd->ended = 1; else vd->next = r; /* video_update decodes forward to the clock's frame */
+    }
+}
+#endif
+static void video_update(Video *vd, double vt) {
+    if (!vd->open || vd->ended) return;
+    long target = (long)(vt * vd->fps);
+#ifdef __PSP__
+    if (vd->hw) {
+        int got_any = 0, guard = 0; const uint32_t *fr = NULL;
+        while (vd->next <= target && guard++ < 600) {
+            int r = avc_next(vd->hw, vd->hwbuf, &fr); /* frames depend on each other: late frames are decoded, just not shown */
+            if (r <= 0) {
+                double rw0 = now_s();
+                if (r == 0 && vd->loop && vd->next > 0 && avc_rewind(vd->hw) == 0) {
+                    static int nlog; if (nlog++ < 3) logf_("video %s looped, rewind %.1f ms\n", vd->name, (now_s() - rw0) * 1000);
+                    vd->t_start += vd->next / vd->fps; target -= vd->next; vd->next = 0; continue;
+                }
+                vd->ended = 1; break;
+            }
+            got_any = 1; vd->next++;
+            if (hw_state == 1 && vd->next >= 90) { hw_state = 2; hw_mark("ok"); logf_("hardware video ok\n"); }
+        }
+        if (got_any) {
+            vd->cur ^= 1;
+            void *px; int pitch;
+            if (SDL_LockTexture(vd->tex[vd->cur], NULL, &px, &pitch) == 0) {
+                /* the decoder leaves alpha at 0 and videos are drawn blended (fades): copy with alpha forced opaque */
+                for (int y = 0; y < AVC_H; y++) {
+                    const uint32_t *src = fr + y * AVC_STRIDE; uint32_t *dst = (uint32_t *)((char *)px + y * pitch);
+                    for (int x = 0; x < 480; x++) dst[x] = src[x] | 0xff000000u;
+                }
+                SDL_UnlockTexture(vd->tex[vd->cur]);
+                vd->has_frame = 1;
+            }
+        }
+        return;
+    }
+#endif
+    plm_frame_t *fr = NULL;
+    int guard = 0;
+    while (vd->next <= target && guard++ < 600) {
+        plm_frame_t *f = plm_video_decode(vd->v);
+        if (!f) {
+            /* a file that yields nothing right after a rewind is dead (e.g. its handle died across PSP sleep): end it
+               instead of rewinding forever */
+            if (vd->loop && vd->next > 0) { plm_video_rewind(vd->v); vd->t_start += vd->next / vd->fps; target -= vd->next; vd->next = 0; continue; }
+            vd->ended = 1; break;
+        }
+        fr = f; vd->next++;
+    }
+    if (fr) {
+        vd->cur ^= 1;
+        void *px; int pitch;
+        if (SDL_LockTexture(vd->tex[vd->cur], NULL, &px, &pitch) == 0) {
+            frame_to_565(fr, px, pitch / 2);
+            SDL_UnlockTexture(vd->tex[vd->cur]);
+            vd->has_frame = 1;
+        }
+    }
+}
+
+/* YCbCr 4:2:0 -> 565 with lookup tables (BT.601 studio range, as pl_mpeg) */
+static int16_t t_rv[256], t_gu[256], t_gv[256], t_bu[256], t_y[256];
+static uint16_t t_r[1024], t_g[1024], t_b[1024];
+static void yuv_lut_init(void) {
+    int bgr = fmt565 == SDL_PIXELFORMAT_BGR565;
+    for (int i = 0; i < 256; i++) {
+        int c = i - 128;
+        t_rv[i] = (int16_t)((c * 104597) >> 16); t_gu[i] = (int16_t)((c * 25674) >> 16);
+        t_gv[i] = (int16_t)((c * 53278) >> 16);  t_bu[i] = (int16_t)((c * 132201) >> 16);
+        t_y[i] = (int16_t)(((i - 16) * 76309) >> 16);
+    }
+    for (int i = 0; i < 1024; i++) {
+        int v = i - 384; v = v < 0 ? 0 : v > 255 ? 255 : v;
+        uint16_t hi = (uint16_t)((v >> 3) << 11), lo = (uint16_t)(v >> 3);
+        t_r[i] = bgr ? lo : hi; t_b[i] = bgr ? hi : lo; t_g[i] = (uint16_t)((v >> 2) << 5);
+    }
+}
+static void frame_to_565(plm_frame_t *f, Uint16 *dst, int pitch_px) {
+    int w = f->width, h = f->height;
+    const uint16_t *R = t_r + 384, *G = t_g + 384, *B = t_b + 384;
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t *y0 = f->y.data + y * f->y.width, *y1 = y0 + f->y.width;
+        const uint8_t *cb = f->cb.data + (y >> 1) * f->cb.width, *cr = f->cr.data + (y >> 1) * f->cr.width;
+        Uint16 *d0 = dst + y * pitch_px, *d1 = d0 + pitch_px;
+        for (int x = 0; x < w; x += 2) {
+            int u = *cb++, v = *cr++;
+            int rr = t_rv[v], gg = t_gu[u] + t_gv[v], bb = t_bu[u], yy;
+            yy = t_y[y0[x]];     d0[x]     = R[yy + rr] | G[yy - gg] | B[yy + bb];
+            yy = t_y[y0[x + 1]]; d0[x + 1] = R[yy + rr] | G[yy - gg] | B[yy + bb];
+            yy = t_y[y1[x]];     d1[x]     = R[yy + rr] | G[yy - gg] | B[yy + bb];
+            yy = t_y[y1[x + 1]]; d1[x + 1] = R[yy + rr] | G[yy - gg] | B[yy + bb];
+        }
+    }
+}
+static void video_draw_full(Video *vd, float a) {
+    if (!vd->has_frame) return;
+    SDL_Texture *t = vd->tex[vd->cur];
+    SDL_SetTextureAlphaMod(t, (Uint8)(a * 255));
+    SDL_Rect src = {0, 1, 480, 270}; SDL_Rect d = {0, Y_OFF, 480, 270};
+    SDL_RenderCopy(ren, t, &src, &d);
+}
+
+/* ================================================================ timeline */
+enum { P_XPOS, P_XANCHOR, P_YPOS, P_YANCHOR, P_ZOOM, P_XZOOM, P_ALPHA, P_ROTATE, NPROP };
+static const char *PROPN[NPROP] = {"xpos", "xanchor", "ypos", "yanchor", "zoom", "xzoom", "alpha", "rotate"};
+
+typedef struct { float t, v; char interp; } Key;
+typedef struct { int img, layer, z; float t_show, t_hide; Key *k[NPROP]; int nk[NPROP]; } Obj;
+typedef struct {
+    TexEnt *te; float w, h;          /* full size, virtual px */
+    float cx, cy, cw, ch;            /* visible box, virtual px */
+    int flip, solid, movie; SDL_Color color;
+} Img;
+typedef struct { float t0, t1; char who[48]; char *text; } Sub;
+typedef struct { float t; int play; char file[160]; float fade; int done; } Amb;
+#define MAXIMG 96
+#define MAXVID 2
+
+typedef struct {
+    char label[64], vo[160], next_kind[16], next[64];
+    float length;
+    Img img[MAXIMG]; int nimg;
+    Obj *obj; int nobj; int *order;  /* draw order: by layer then z */
+    Sub *sub; int nsub;
+    Amb amb[16]; int namb;
+    struct { float t, pos; int done; } seek[16]; int nseek;
+    Video vid[MAXVID]; int vid_img[MAXVID]; int nvid;
+} Scene;
+
+static Scene S;
+
+static void scene_free(void) {
+    for (int i = 0; i < S.nvid; i++) video_close(&S.vid[i]);
+    for (int i = 0; i < S.nobj; i++) for (int p = 0; p < NPROP; p++) free(S.obj[i].k[p]);
+    for (int i = 0; i < S.nsub; i++) free(S.sub[i].text);
+    free(S.obj); free(S.sub); free(S.order);
+    memset(&S, 0, sizeof S);
+}
+
+static int order_layer_z(const void *a, const void *b) {
+    const Obj *x = &S.obj[*(const int *)a], *y = &S.obj[*(const int *)b];
+    if (x->layer != y->layer) return x->layer - y->layer;
+    if (x->z != y->z) return x->z - y->z;
+    return *(const int *)a - *(const int *)b;
+}
+
+static double last_load_ms;
+
+static int scene_load(const char *label) {
+    scene_free();
+    tex_stamp++;
+    char p[512];
+    snprintf(p, sizeof p, "%s/tl/%s.tl", g_assets, label);
+    FILE *fp = fopen(p, "r");
+    if (!fp) { logf_("timeline %s not found\n", p); return -1; }
+    static char line[4096];
+    int cap_obj = 0, cap_sub = 0;
+    double t0 = now_s();
+    /* pass 1: mark cached textures this scene reuses, then free the rest down to the budget BEFORE loading,
+       so peak memory is not old scene + new scene */
+    while (fgets(line, sizeof line, fp)) {
+        int id, flip; char spec[300];
+        if (sscanf(line, "IMG %d %299s %d", &id, spec, &flip) == 3 && strncmp(spec, "SOLID:", 6) && strncmp(spec, "MOVIE:", 6)) {
+            char rel[400], ap[512]; asset_rel(rel, sizeof rel, spec); snprintf(ap, sizeof ap, "%s/%s", g_assets, rel);
+            for (int i = 0; i < MAXTEX; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) texc[i].stamp = tex_stamp;
+        }
+    }
+    tex_trim(TEX_BUDGET);
+    rewind(fp);
+    while (fgets(line, sizeof line, fp)) {
+        line[strcspn(line, "\n")] = 0;
+        char kw[8]; if (sscanf(line, "%7s", kw) != 1) continue;
+        if (!strcmp(kw, "SCENE")) {
+            sscanf(line, "SCENE %63s %159s %f", S.label, S.vo, &S.length);
+        } else if (!strcmp(kw, "IMG")) {
+            int id, flip; char spec[300];
+            sscanf(line, "IMG %d %299s %d", &id, spec, &flip);
+            if (id >= MAXIMG) continue;
+            Img *im = &S.img[id]; S.nimg = id + 1 > S.nimg ? id + 1 : S.nimg;
+            im->flip = flip;
+            if (!strncmp(spec, "SOLID:", 6)) {
+                unsigned c; sscanf(spec + 7, "%x", &c); im->solid = 1;
+                im->color = (SDL_Color){c >> 16, (c >> 8) & 255, c & 255, 255}; im->w = im->cw = 1920; im->h = im->ch = 1080;
+            } else if (!strncmp(spec, "MOVIE:", 6)) {
+                im->movie = 1; im->w = im->cw = 1920; im->h = im->ch = 1080;
+                if (S.nvid < MAXVID) {
+                    /* Movie displayables loop by default; the ending movies are defined with loop=False */
+                    int loop = strstr(spec + 6, "end.webm") == NULL;
+                    if (video_open(&S.vid[S.nvid], spec + 6, loop) == 0) { S.vid_img[S.nvid] = id; S.nvid++; }
+                }
+            } else {
+                char rel[400]; asset_rel(rel, sizeof rel, spec);
+                const Crop *c = crop_find(rel);
+                char ap[512]; snprintf(ap, sizeof ap, "%s/%s", g_assets, rel);
+                im->te = tex_get(ap);
+                if (c) {
+                    im->w = c->fw / VS; im->h = c->fh / VS;
+                    im->cx = c->x / VS; im->cy = c->y / VS; im->cw = c->w / VS; im->ch = c->h / VS;
+                } else if (im->te) {
+                    im->w = im->cw = im->te->tw / VS; im->h = im->ch = im->te->th / VS;
+                }
+            }
+        } else if (!strcmp(kw, "OBJ")) {
+            int id; Obj o = {0};
+            sscanf(line, "OBJ %d %d %d %d %f %f", &id, &o.img, &o.layer, &o.z, &o.t_show, &o.t_hide);
+            while (id >= cap_obj) { cap_obj = cap_obj ? cap_obj * 2 : 64; S.obj = realloc(S.obj, cap_obj * sizeof(Obj)); }
+            S.obj[id] = o; if (id + 1 > S.nobj) S.nobj = id + 1;
+        } else if (!strcmp(kw, "KEY")) {
+            int id; char pn[16]; Key k;
+            sscanf(line, "KEY %d %15s %f %f %c", &id, pn, &k.t, &k.v, &k.interp);
+            for (int pi = 0; pi < NPROP; pi++) if (!strcmp(pn, PROPN[pi])) {
+                Obj *o = &S.obj[id];
+                o->k[pi] = realloc(o->k[pi], (o->nk[pi] + 1) * sizeof(Key));
+                o->k[pi][o->nk[pi]++] = k;
+            }
+        } else if (!strcmp(kw, "SUB")) {
+            if (S.nsub >= cap_sub) { cap_sub = cap_sub ? cap_sub * 2 : 32; S.sub = realloc(S.sub, cap_sub * sizeof(Sub)); }
+            Sub *s = &S.sub[S.nsub++];
+            sscanf(line, "SUB %f %f %47s", &s->t0, &s->t1, s->who);
+            if (!strcmp(s->who, "-")) s->who[0] = 0;
+            for (char *c = s->who; *c; c++) if (*c == '_') *c = ' ';
+            const char *bar = strstr(line, " | ");
+            s->text = strdup(bar ? bar + 3 : "");
+            for (char *c = s->text; (c = strstr(c, "\\n")); ) { *c = '\n'; memmove(c + 1, c + 2, strlen(c + 2) + 1); }
+        } else if (!strcmp(kw, "AMB") && S.namb < 16) {
+            Amb *a = &S.amb[S.namb++]; char op[8];
+            sscanf(line, "AMB %f %7s %159s %f", &a->t, op, a->file, &a->fade);
+            a->play = !strcmp(op, "play");
+        } else if (!strcmp(kw, "VOSEEK") && S.nseek < 16) {
+            sscanf(line, "VOSEEK %f %f", &S.seek[S.nseek].t, &S.seek[S.nseek].pos);
+            S.nseek++;
+        } else if (!strcmp(kw, "NEXT")) {
+            sscanf(line, "NEXT %15s %63s", S.next_kind, S.next);
+        }
+    }
+    fclose(fp);
+    S.order = malloc(sizeof(int) * (S.nobj ? S.nobj : 1));
+    for (int i = 0; i < S.nobj; i++) S.order[i] = i;
+    qsort(S.order, S.nobj, sizeof(int), order_layer_z);
+    tex_trim(TEX_BUDGET);
+    last_load_ms = (now_s() - t0) * 1000.0;
+    logf_("scene %s: %d images, %d objects, %d lines, load %.0f ms, textures %ld KB (peak %ld KB)\n", S.label, S.nimg,
+          S.nobj, S.nsub, last_load_ms, tex_bytes_total / 1024, tex_bytes_peak / 1024);
+    logf_("  decode %.0f ms, upload %.0f ms, %d preloaded\n", t_decode * 1000, t_upload * 1000, pf_hits); t_decode = t_upload = 0; pf_hits = 0;
+    return 0;
+}
+
+static float prop_at(const Obj *o, int p, float t) {
+    const Key *k = o->k[p]; int n = o->nk[p];
+    if (!n) return (p == P_ZOOM || p == P_XZOOM || p == P_ALPHA) ? 1.0f : 0.0f;
+    float v = k[0].v;
+    for (int i = 0; i < n; i++) {
+        if (k[i].t <= t) { v = k[i].v; continue; }
+        if (i == 0) return k[0].v;
+        if (k[i].interp == 'S') return k[i - 1].v;
+        float f = (t - k[i - 1].t) / (k[i].t - k[i - 1].t);
+        if (k[i].interp == 'E') f = 1 - (1 - f) * (1 - f) * (1 - f);
+        return k[i - 1].v + (k[i].v - k[i - 1].v) * f;
+    }
+    return v;
+}
+
+static Video *video_for_img(int img) { for (int i = 0; i < S.nvid; i++) if (S.vid_img[i] == img) return &S.vid[i]; return NULL; }
+
+static void draw_obj(const Obj *o, float t) {
+    const Img *im = &S.img[o->img];
+    float a = prop_at(o, P_ALPHA, t);
+    if (a <= 0.003f) return;
+    if (a > 1) a = 1;
+    float zoom = prop_at(o, P_ZOOM, t), xz = prop_at(o, P_XZOOM, t);
+    float sx = zoom * fabsf(xz), sy = zoom;
+    float W = im->w * sx, H = im->h * sy;
+    float x = prop_at(o, P_XPOS, t) * 1920 - prop_at(o, P_XANCHOR, t) * W;
+    float y = prop_at(o, P_YPOS, t) * 1080 - prop_at(o, P_YANCHOR, t) * H;
+    if (im->solid) {
+        SDL_FRect d = {x * VS, y * VS + Y_OFF, W * VS, H * VS};
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(ren, im->color.r, im->color.g, im->color.b, (Uint8)(a * 255));
+        SDL_RenderFillRectF(ren, &d);
+        return;
+    }
+    if (im->movie) {
+        Video *vd = video_for_img(o->img);
+        if (!vd || !vd->has_frame) return;
+        SDL_Texture *tx = vd->tex[vd->cur];
+        SDL_SetTextureAlphaMod(tx, (Uint8)(a * 255));
+        SDL_Rect src = {0, 1, 480, 270};
+        SDL_FRect d = {x * VS, y * VS + Y_OFF, W * VS, H * VS};
+        SDL_RenderCopyF(ren, tx, &src, &d);
+        return;
+    }
+    if (!im->te || !im->te->tex) return;
+    int flip = (im->flip ? 1 : 0) ^ (xz < 0 ? 1 : 0);
+    float cx = flip ? im->w - im->cx - im->cw : im->cx;
+    SDL_FRect d = {(x + cx * sx) * VS, (y + im->cy * sy) * VS + Y_OFF, im->cw * sx * VS, im->ch * sy * VS};
+    float rot = prop_at(o, P_ROTATE, t);
+    SDL_SetTextureAlphaMod(im->te->tex, (Uint8)(a * 255));
+    if (rot == 0 && !flip) { SDL_RenderCopyF(ren, im->te->tex, NULL, &d); return; }
+    SDL_FPoint ctr = {(x + W / 2) * VS - d.x, (y + H / 2) * VS + Y_OFF - d.y};
+    SDL_RenderCopyExF(ren, im->te->tex, NULL, &d, rot, &ctr, flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+}
+
+static int obj_visible(const Obj *o, float t) { return t >= o->t_show && (o->t_hide < 0 || t < o->t_hide); }
+
+static void draw_layer(int layer, float t) {
+    for (int k = 0; k < S.nobj; k++) {
+        const Obj *o = &S.obj[S.order[k]];
+        if (o->layer != layer || !obj_visible(o, t)) continue;
+        draw_obj(o, t);
+    }
+}
+
+/* movies: start when their first object becomes visible; audio rides the S_MOV stream */
+static void videos_update(float t) {
+    for (int i = 0; i < S.nvid; i++) {
+        Video *vd = &S.vid[i];
+        int vis = 0; float first = 1e9f;
+        for (int k = 0; k < S.nobj; k++) if (S.obj[k].img == S.vid_img[i]) {
+            if (S.obj[k].t_show < first) first = S.obj[k].t_show;
+            if (obj_visible(&S.obj[k], t)) vis = 1;
+        }
+        if (!vd->started && t >= first) {
+            vd->started = 1; vd->t_start = first;
+            if (vd->has_audio) {
+                char rel[160]; snprintf(rel, sizeof rel, "video/%s.mp3", vd->name);
+                snd_play(S_MOV, rel, 0, 0);
+                double off = t - first;
+                if (off > 0.05) { SDL_LockAudioDevice(audio_dev); mpg123_seek(st[S_MOV].mh, (off_t)(off * RATE), SEEK_SET); SDL_UnlockAudioDevice(audio_dev); }
+            }
+        }
+        if (vd->started && vis) video_update(vd, t - vd->t_start);
+    }
+}
+
+/* ================================================================ persistence (endings, settings, saves) */
+#define NEND 15
+static char seen_endings[NEND][16]; static int nseen; /* in order reached (tracker lists newest first) */
+static int seen_tip, new_ending;
+
+/* Saves survive power loss mid-write: write "<path>.tmp", then swap it in. The PSP's rename will not replace an
+   existing file, so the old one is removed first; if power dies between the two steps, safe_open finds the .tmp. */
+static FILE *safe_begin(const char *path, char *tmp, size_t n) { snprintf(tmp, n, "%s.tmp", path); return fopen(tmp, "w"); }
+static void safe_commit(FILE *f, const char *path, const char *tmp) {
+    int ok = fflush(f) == 0 && !ferror(f);
+    fclose(f);
+    if (!ok) { remove(tmp); logf_("write %s failed\n", path); return; }
+    remove(path);
+    if (rename(tmp, path) != 0) logf_("rename %s failed\n", tmp);
+}
+static FILE *safe_open(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (f) return f;
+    char tmp[96]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if ((f = fopen(tmp, "r"))) { fclose(f); rename(tmp, path); return fopen(path, "r"); } /* finish an interrupted swap */
+    return NULL;
+}
+/* scenes played to their end (scene_NNNN), for hold-R skipping; saved as "seen <hex>" */
+static int box_alpha = 0; /* Options > Text Box: 0 solid, 1 75%, 2 50% */
+static int text_size = 1; /* Options > Text Size: 0 Small (the original layout), 1 Medium, 2 Large */
+#define NSEEN_BITS 1024
+static unsigned char seen_scene[NSEEN_BITS / 8];
+static int scene_num(const char *label) { int n; return sscanf(label, "scene_%d", &n) == 1 && n >= 0 && n < NSEEN_BITS ? n : -1; }
+static int scene_seen(const char *label) { int n = scene_num(label); return n >= 0 && (seen_scene[n / 8] >> (n % 8) & 1); }
+static void persist_save(void);
+static void scene_mark_seen(const char *label) {
+    int n = scene_num(label);
+    if (n < 0 || scene_seen(label)) return;
+    seen_scene[n / 8] |= 1 << (n % 8);
+    persist_save();
+}
+static void persist_save(void) {
+    char tmp[96]; FILE *f = safe_begin("persist.txt", tmp, sizeof tmp);
+    if (!f) return;
+    fprintf(f, "vol %d %d\ntip %d\nnew %d\ntsize %d\nbox %d\n", (int)(vol_scene * 100 + .5f), (int)(vol_ui * 100 + .5f), seen_tip, new_ending, text_size, box_alpha);
+    for (int i = 0; i < nseen; i++) fprintf(f, "end %s\n", seen_endings[i]);
+    fprintf(f, "seen ");
+    for (int i = 0; i < NSEEN_BITS / 8; i++) fprintf(f, "%02x", seen_scene[i]);
+    fprintf(f, "\n");
+    safe_commit(f, "persist.txt", tmp);
+}
+static void persist_load(void) {
+    FILE *f = safe_open("persist.txt");
+    if (!f) return;
+    char line[600];
+    while (fgets(line, sizeof line, f)) {
+        int a, b; char e[16];
+        if (!strncmp(line, "seen ", 5)) {
+            for (int i = 0; i < NSEEN_BITS / 8; i++) { unsigned v; if (sscanf(line + 5 + 2 * i, "%2x", &v) != 1) break; seen_scene[i] = (unsigned char)v; }
+            continue;
+        }
+        if (sscanf(line, "vol %d %d", &a, &b) == 2) { vol_scene = (a < 0 ? 0 : a > 100 ? 100 : a) / 100.f; vol_ui = (b < 0 ? 0 : b > 100 ? 100 : b) / 100.f; }
+        else if (sscanf(line, "tip %d", &a) == 1) seen_tip = a;
+        else if (sscanf(line, "tsize %d", &a) == 1 && a >= 0 && a <= 2) text_size = a;
+        else if (sscanf(line, "box %d", &a) == 1 && a >= 0 && a <= 2) box_alpha = a;
+        else if (sscanf(line, "new %d", &a) == 1) new_ending = a;
+        else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND) snprintf(seen_endings[nseen++], 16, "%s", e);
+    }
+    fclose(f);
+}
+static void ending_reached(const char *id) {
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen_endings[i], id)) return;
+    if (nseen < NEND) snprintf(seen_endings[nseen++], 16, "%s", id);
+    new_ending = 1;
+    persist_save();
+}
+
+#define NSLOT 7 /* 0 = auto */
+typedef struct { int used; char label[64]; float t; long when; char desc[96]; } SaveSlot;
+static SaveSlot slots[NSLOT];
+
+static void slots_load(void) {
+    for (int i = 0; i < NSLOT; i++) {
+        char p[64]; snprintf(p, sizeof p, "saves/slot%d.txt", i);
+        FILE *f = safe_open(p); memset(&slots[i], 0, sizeof slots[i]);
+        if (!f) continue;
+        if (fscanf(f, "%63s %f %ld ", slots[i].label, &slots[i].t, &slots[i].when) == 3) {
+            slots[i].used = 1;
+            if (fgets(slots[i].desc, sizeof slots[i].desc, f)) slots[i].desc[strcspn(slots[i].desc, "\n")] = 0;
+        }
+        fclose(f);
+    }
+}
+static void slot_write(int i, const char *label, float t, const char *desc) {
+    mkdir("saves", 0777);
+    char p[64]; snprintf(p, sizeof p, "saves/slot%d.txt", i);
+    char tmp[96]; FILE *f = safe_begin(p, tmp, sizeof tmp); if (!f) { logf_("cannot write %s\n", p); return; }
+    long now = (long)time(NULL);
+    fprintf(f, "%s %.3f %ld\n%s\n", label, t, now, desc);
+    safe_commit(f, p, tmp);
+    SaveSlot *sl = &slots[i]; /* no reread of all 7 files: this runs mid-scene for the autosave */
+    sl->used = 1; snprintf(sl->label, sizeof sl->label, "%s", label); sl->t = t; sl->when = now;
+    snprintf(sl->desc, sizeof sl->desc, "%s", desc);
+}
+
+/* ================================================================ fonts / shared UI */
+static Font f_dlg_s[3], f_name, f_choice_s[3], f_ui, f_small, f_text, f_joy;
+#define f_dlg (f_dlg_s[text_size])
+#define f_choice (f_choice_s[text_size])
+#define CHOICE_PITCH (17 + text_size)
+static const SDL_Color C_WHITE = {255, 255, 255, 255}, C_BLACK = {0, 0, 0, 255}, C_GREY = {0x88, 0x88, 0x88, 255},
+                       C_HOVER = {0x66, 0xc1, 0xe0, 255}, C_NAME = {0x27, 0x9b, 0xe8, 255};
+
+static void fill(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, r, g, b, a);
+    SDL_Rect d = {x, y, w, h}; SDL_RenderFillRect(ren, &d);
+}
+/* selection bar with 1 px rounded corners */
+static void hl_bar(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    fill(x + 1, y, w - 2, 1, r, g, b, a); fill(x, y + 1, w, h - 2, r, g, b, a); fill(x + 1, y + h - 1, w - 2, 1, r, g, b, a);
+}
+
+/* ================================================================ game: scene playback */
+typedef struct { char text[160]; char target[64]; } Opt;
+static Opt opts[8]; static int nopts, sel;
+static int menu_open;
+static double menu_t0;
+
+static void menu_load(const char *mid) {
+    char p[512]; snprintf(p, sizeof p, "%s/tl/menus.txt", g_assets);
+    FILE *fp = fopen(p, "r"); nopts = 0; sel = 0;
+    if (!fp) die("menus.txt missing\n");
+    static char line[1024]; int in = 0;
+    while (fgets(line, sizeof line, fp)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!strncmp(line, "MENU ", 5)) { in = !strcmp(line + 5, mid); continue; }
+        if (in && !strncmp(line, "OPT ", 4) && nopts < 8) {
+            char *bar = strstr(line, " | ");
+            sscanf(line, "OPT %63s", opts[nopts].target);
+            snprintf(opts[nopts].text, sizeof opts[nopts].text, "%s", bar ? bar + 3 : "?");
+            for (char *c = opts[nopts].text; (c = strstr(c, "\\n")); ) { *c = '\n'; memmove(c + 1, c + 2, strlen(c + 2) + 1); }
+            nopts++;
+        }
+    }
+    fclose(fp);
+}
+
+static float scene_t(void) { return clock_frames / (float)RATE; }
+
+/* where the vo track is at scene time t (VOSEEK table); -1 = not started yet */
+static double vo_pos_at(float t, int *seek_idx) {
+    int last = -1;
+    for (int i = 0; i < S.nseek; i++) if (S.seek[i].t <= t) last = i;
+    *seek_idx = last;
+    if (last >= 0) return S.seek[last].pos + (t - S.seek[last].t);
+    if (S.nseek && S.seek[0].pos == 0 && S.seek[0].t < 1.0f) return -1; /* audio-start latency (extract.py VO_LATENCY) */
+    return t;
+}
+
+static int end_seen_before; /* the ending now playing was reached before: X skips it */
+/* queue the images of scene `label` that are not in the texture cache yet */
+static void preload_scene(const char *label) {
+#ifdef __PSP__
+    /* the heap owns nearly all RAM (PSP_HEAP_SIZE_KB), so system free memory says nothing: check the heap */
+    struct mallinfo mi = mallinfo();
+    if (mi.fordblks < 6 * 1024 * 1024 && tex_bytes_total > 6 * 1024 * 1024) return;
+#endif
+    char p[512]; snprintf(p, sizeof p, "%s/tl/%s.tl", g_assets, label);
+    FILE *fp = fopen(p, "r"); if (!fp) return;
+    char line[512];
+    while (fgets(line, sizeof line, fp)) {
+        int id, flip; char spec[300];
+        if (strncmp(line, "IMG ", 4) || sscanf(line, "IMG %d %299s %d", &id, spec, &flip) != 3) continue;
+        if (!strncmp(spec, "SOLID:", 6) || !strncmp(spec, "MOVIE:", 6)) continue;
+        char ap[512]; asset_path(ap, sizeof ap, spec);
+        int cached = 0;
+        for (int i = 0; i < MAXTEX && !cached; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) cached = 1;
+        size_t n = strlen(ap);
+        if (cached || n < 4 || strcmp(ap + n - 4, ".png")) continue;
+        strcpy(ap + n - 3, "c9t");
+        pf_queue(ap);
+    }
+    fclose(fp);
+}
+static void go_main_menu(void);
+static void start_scene_at(const char *label_in, float t0) {
+    /* own copy: callers may pass memory that scene_load clears (S.next did, and broke every scene-to-scene jump) */
+    char label[64]; snprintf(label, sizeof label, "%s", label_in);
+    clock_run = 0;
+    snd_stop(S_MOV, 0);
+    int lr = scene_load(label);
+    pf_clear();
+    if (lr != 0) { logf_("scene %s failed to load, back to the title screen\n", label); go_main_menu(); return; }
+    end_seen_before = 0;
+    if (!strncmp(label, "end_", 4)) {
+        for (int i = 0; i < nseen; i++) if (!strcmp(seen_endings[i], label + 4)) end_seen_before = 1;
+        ending_reached(label + 4);
+    }
+    SDL_LockAudioDevice(audio_dev);
+    clock_frames = (Sint64)(t0 * RATE);
+    if (strcmp(S.vo, "-")) {
+        char p[512]; asset_path(p, sizeof p, S.vo);
+        stream_open(&st[S_VO], p, 0);
+        int si; double pos = vo_pos_at(t0, &si);
+        for (int i = 0; i <= si; i++) S.seek[i].done = 1;
+        if (pos < 0) st[S_VO].pending = 1;
+        else if (pos > 0.01) mpg123_seek(st[S_VO].mh, (off_t)(pos * RATE), SEEK_SET);
+    } else { st[S_VO].active = 0; st[S_VO].pending = 0; }
+    SDL_UnlockAudioDevice(audio_dev);
+    /* ambience: the newest event at or before t0 decides */
+    int last = -1;
+    for (int i = 0; i < S.namb; i++) if (S.amb[i].t <= t0 + 1e-4f) { S.amb[i].done = 1; last = i; }
+    if (last >= 0) { if (S.amb[last].play) snd_play(S_AMB, S.amb[last].file, 1, t0 > 0 ? 0.5f : S.amb[last].fade); else snd_stop(S_AMB, 0); }
+    menu_open = 0;
+    clock_run = 1;
+}
+
+/* jump within the loaded scene (hold-R skip): clock and voice track move together */
+static void scene_seek(float t0) {
+    SDL_LockAudioDevice(audio_dev);
+    clock_frames = (Sint64)(t0 * RATE);
+    if (strcmp(S.vo, "-") && st[S_VO].mh) {
+        int si; double pos = vo_pos_at(t0, &si);
+        for (int i = 0; i < S.nseek; i++) S.seek[i].done = i <= si;
+        if (pos < 0) { st[S_VO].pending = 1; }
+        else { mpg123_seek(st[S_VO].mh, (off_t)(pos * RATE), SEEK_SET); st[S_VO].active = 1; st[S_VO].pending = 0; }
+    }
+    SDL_UnlockAudioDevice(audio_dev);
+    /* ambience: newest event at or before t0 decides (no burst of every passed event) */
+    int last = -1;
+    for (int i = 0; i < S.namb; i++) if (!S.amb[i].done && S.amb[i].t <= t0 + 1e-4f) { S.amb[i].done = 1; last = i; }
+    if (last >= 0) { if (S.amb[last].play) snd_play(S_AMB, S.amb[last].file, 1, 0.3f); else snd_stop(S_AMB, 0.3f); }
+}
+
+static void scene_events(float t) {
+    for (int i = 0; i < S.nseek; i++) if (!S.seek[i].done && t >= S.seek[i].t) {
+        S.seek[i].done = 1;
+        SDL_LockAudioDevice(audio_dev);
+        if (st[S_VO].mh && strcmp(S.vo, "-")) { mpg123_seek(st[S_VO].mh, (off_t)(S.seek[i].pos * RATE), SEEK_SET); st[S_VO].active = 1; st[S_VO].pending = 0; }
+        SDL_UnlockAudioDevice(audio_dev);
+    }
+    for (int i = 0; i < S.namb; i++) {
+        Amb *a = &S.amb[i];
+        if (!a->done && t >= a->t) { a->done = 1; if (a->play) snd_play(S_AMB, a->file, 1, a->fade); else snd_stop(S_AMB, a->fade); }
+    }
+    videos_update(t);
+}
+
+static const Sub *sub_at(float t) {
+    const Sub *cur = NULL;
+    for (int i = 0; i < S.nsub; i++) if (t >= S.sub[i].t0 && t < S.sub[i].t1) cur = &S.sub[i];
+    return cur;
+}
+
+/* backlog: the last lines shown, across scenes (L in game) */
+#define NLOG 40
+static struct { char who[48]; char text[256]; } blog[NLOG];
+static int blog_n, blog_head; /* entries, next write index */
+static void backlog_add(const Sub *s) {
+    int last = (blog_head + NLOG - 1) % NLOG;
+    if (blog_n && !strcmp(blog[last].text, s->text) && !strcmp(blog[last].who, s->who)) return;
+    snprintf(blog[blog_head].who, sizeof blog[0].who, "%s", s->who);
+    snprintf(blog[blog_head].text, sizeof blog[0].text, "%s", s->text);
+    blog_head = (blog_head + 1) % NLOG; if (blog_n < NLOG) blog_n++;
+}
+static void draw_say(const Sub *cur) {
+    Gui *tb = gui_get("textbox");
+    static const float ba[3] = {1.f, .75f, .5f};
+    gui_draw("textbox", 0, (float)(270 - tb->h - tb->y), ba[box_alpha]);
+    if (cur->who[0]) text_draw(&f_name, NAME_X, Y_OFF + NAME_Y, cur->who, NULL, C_NAME, 255);
+    /* Small keeps the original layout; Medium/Large use more of the notebook's width (it runs to x ~440) and
+       center their (at most 3, measured over every line in the game) lines in the 57 px box */
+    static const int dw[3] = {DLG_W, 350, 350}, dp[3] = {DLG_PITCH, 17, 18};
+    int dy = text_size == 0 ? DLG_Y : 213 + (57 - 3 * dp[text_size]) / 2;
+    text_wrap(&f_dlg, DLG_X, Y_OFF + dy, dw[text_size], dp[text_size], cur->text, C_BLACK, 1, 0, 0);
+}
+
+#define CHOICE_W 216 /* fits the widened screen (238 px) with the highlight bar's margins */
+static void draw_choice(void) {
+    gui_draw("choice_window", 0, 0, 1);
+    /* centered on the phone's screen (tools/assets.py LCD_DST: x 110..348, y 36..182 in choice_window.png); the
+       original's fixed top (y 81) left the options sitting high */
+    Gui *g = gui_get("choice_window");
+    const int cx = g->x + (110 + 348) / 2, cy = g->y + (36 + 182) / 2;
+    int lines[8], ws[8], total = 0;
+    for (int i = 0; i < nopts && i < 8; i++) {
+        lines[i] = text_wrap(&f_choice, 0, 0, CHOICE_W, CHOICE_PITCH, opts[i].text, C_BLACK, 0, 0, 0);
+        int w = 0;
+        for (const char *s = opts[i].text; *s; ) { const char *e = strchr(s, '\n'); if (!e) e = s + strlen(s); int lw = text_w(&f_choice, s, e); if (lw > w) w = lw; s = *e ? e + 1 : e; }
+        ws[i] = w > CHOICE_W ? CHOICE_W : w;
+        total += lines[i] * CHOICE_PITCH + (i ? 8 : 0);
+    }
+    int y = Y_OFF + cy - total / 2;
+    for (int i = 0; i < nopts && i < 8; i++) {
+        int x = cx - ws[i] / 2;
+        /* selected: dark bar with the phone LCD's light green as text (the original's #AEB88D hover vanished on the
+           green screen on a small display) */
+        if (i == sel) hl_bar(x - 6, y - 2, ws[i] + 12, lines[i] * CHOICE_PITCH + 3, 0x26, 0x2c, 0x18, 235);
+        /* each wrapped line centered on its own (same breaks as text_wrap) */
+        SDL_Color c = i == sel ? (SDL_Color){0xe4, 0xec, 0xbc, 255} : C_BLACK;
+        int ly = y;
+        for (const char *t = opts[i].text; *t; ) {
+            const char *end = t, *brk = NULL;
+            while (*end && *end != '\n') {
+                const char *nx = end; utf8_next(&nx);
+                if (text_w(&f_choice, t, nx) > CHOICE_W) break;
+                if (*end == ' ') brk = end;
+                end = nx;
+            }
+            if (*end && *end != '\n' && brk) end = brk;
+            if (end == t) utf8_next(&end);
+            text_draw(&f_choice, cx - text_w(&f_choice, t, end) / 2, ly, t, end, c, 255);
+            ly += CHOICE_PITCH; t = end;
+            if (*t == '\n') t++; else while (*t == ' ') t++;
+        }
+        y += lines[i] * CHOICE_PITCH + 8;
+    }
+}
+
+static void draw_scene(float t) {
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    SDL_RenderClear(ren);
+    draw_layer(0, t);
+    const Sub *cur = sub_at(t);
+    if (cur) draw_say(cur);
+    if (menu_open && nopts) draw_choice();
+    draw_layer(1, t);
+}
+
+/* ================================================================ app states */
+enum { ST_SPLASH, ST_MAIN, ST_GAME, ST_PAUSE, ST_SAVE, ST_LOAD, ST_OPTIONS, ST_ABOUT, ST_TRACKER, ST_QUIT, ST_BACKLOG };
+static int state = ST_SPLASH, prev_state, sub_sel, sub_scroll;
+static int script_state(void) { return state; }
+static int script_sel(void) { return sub_sel; }
+static double state_t0;
+static Video splash;
+static int pause_return_state;
+static int nm_pending;
+
+static void set_state(int s) { prev_state = state; state = s; state_t0 = now_s(); sub_sel = 0; sub_scroll = 0; }
+static double st_time(void) { return now_s() - state_t0; }
+
+static void release_menu_gui(void) {
+    const char *names[] = {"main_menu", "logo", "nvl", "text_access", "et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight",
+                           "et_back", "et_scroll", "et_bubble", "game_menu", "about_feather", "newgame", "newgame_selected", "continue",
+                           "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) gui_release(names[i]);
+}
+
+static void go_main_menu(void) {
+    clock_run = 0;
+    scene_free();
+    snd_stop(S_VO, 0); snd_stop(S_AMB, 0); snd_stop(S_MOV, 0);
+    game_paused = 0;
+    tex_stamp++; tex_trim(0);
+    if (!st[S_BGM].active || st[S_BGM].target <= 0) snd_play(S_BGM, "audio/menu_piano.mp3", 1, 0);
+    set_state(ST_MAIN);
+    if (new_ending) { sfx("NewTextAlert"); nm_pending = 1; }
+}
+
+static void new_game(void) {
+    new_ending = 0; persist_save();
+    snd_stop(S_BGM, 0.7f);
+    release_menu_gui();
+    set_state(ST_GAME);
+    start_scene_at("start", 0);
+}
+
+static void load_slot(int i) {
+    if (!slots[i].used) return;
+    snd_stop(S_BGM, 0.7f);
+    release_menu_gui();
+    game_paused = 0;
+    set_state(ST_GAME);
+    start_scene_at(slots[i].label, slots[i].t);
+    if (state != ST_GAME) { logf_("save slot %d (%s) did not load\n", i, slots[i].label); slots[i].used = 0; }
+}
+
+/* save point = start of the current line (as Ren'Py does) */
+static void save_point(float t, float *tp, char *desc, size_t n) {
+    const Sub *cur = sub_at(t);
+    const Sub *last = NULL;
+    for (int i = 0; i < S.nsub; i++) if (S.sub[i].t0 <= t) last = &S.sub[i];
+    if (!cur) cur = last;
+    *tp = cur ? cur->t0 : 0;
+    if (cur) {
+        char tmp[200]; snprintf(tmp, sizeof tmp, "%s%s%s", cur->who, cur->who[0] ? ": " : "", cur->text);
+        for (char *c = tmp; *c; c++) if (*c == '\n') *c = ' ';
+        snprintf(desc, n, "%s", tmp);
+    } else snprintf(desc, n, "%s", S.label);
+}
+
+static int can_pause(void) { return strcmp(S.label, "start") && strncmp(S.label, "end_", 4); }
+
+/* ---------------------------------------------------------------- button prompts */
+/* PSP-style prompt bar: icon + label pairs ("cross", "Select", ...), right-aligned at the bottom like first-party
+   games. Icons are tools/assets.py conv_buttons; labels get a soft shadow so they read on any background. */
+static int prompts_y = 252; /* top row (4) for hints that must not cover the text box */
+static void prompts(int n, const char *const *pairs) {
+    int widths[8], total = 0;
+    for (int i = 0; i < n && i < 8; i++) {
+        char nm[32]; snprintf(nm, sizeof nm, "btn_%s", pairs[i * 2]);
+        widths[i] = gui_get(nm)->w + 3 + text_w(&f_small, pairs[i * 2 + 1], NULL);
+        total += widths[i] + (i ? 12 : 0);
+    }
+    int x = 470 - total, y = prompts_y;
+    for (int i = 0; i < n && i < 8; i++) {
+        char nm[32]; snprintf(nm, sizeof nm, "btn_%s", pairs[i * 2]);
+        Gui *g = gui_get(nm);
+        gui_draw(nm, (float)x, (float)(y + (15 - g->h) / 2), 1);
+        int tx = x + g->w + 3, ty = Y_OFF + y + 1;
+        text_draw(&f_small, tx + 1, ty + 1, pairs[i * 2 + 1], NULL, (SDL_Color){0, 0, 0, 255}, 150);
+        text_draw(&f_small, tx, ty, pairs[i * 2 + 1], NULL, (SDL_Color){0xf2, 0xf2, 0xf2, 255}, 255);
+        x += widths[i] + 12;
+    }
+}
+#define PROMPTS(...) do { static const char *const pr_[] = {__VA_ARGS__}; prompts((int)(sizeof pr_ / sizeof *pr_ / 2), pr_); } while (0)
+
+/* ---------------------------------------------------------------- game state */
+static void game_frame(void) {
+    float t = scene_t();
+    if (!strcmp(S.label, "start") && pressed[B_OK]) { /* the opening's Skip button */
+        snd_stop(S_MOV, 0);
+        start_scene_at("scene_0002", 0); return;
+    }
+    if (end_seen_before && !strncmp(S.label, "end_", 4) && pressed[B_OK] && t < S.length) {
+        for (int i = 0; i < S.nvid; i++) S.vid[i].ended = 1; /* never decode forward to the new time */
+        snd_stop(S_MOV, 0);
+        scene_seek(S.length); t = S.length;
+    }
+    if (pressed[B_L] && can_pause() && blog_n && !menu_open) {
+        game_paused = 1; sfx("MainMenuRollover"); set_state(ST_BACKLOG); return;
+    }
+    if (pressed[B_START] && can_pause()) {
+        game_paused = 1; pause_return_state = ST_GAME;
+        float tp; char d[96]; save_point(t, &tp, d, sizeof d);
+        slot_write(0, S.label, tp, d); /* autosave whenever the player pauses */
+        sfx("MainMenuPress");
+        set_state(ST_PAUSE); return;
+    }
+    /* hold R: in a scene already played to its end, jump line by line (not while a scene video plays: decoding
+       forward to the new time would stall) */
+    int can_skip = scene_seen(S.label) && !menu_open;
+    for (int i = 0; i < S.nvid && can_skip; i++) if (S.vid[i].open && S.vid[i].started && !S.vid[i].ended) can_skip = 0;
+    static double skip_at;
+    if (can_skip && held[B_R] && now_s() >= skip_at) {
+        float to = S.length;
+        for (int i = 0; i < S.nsub; i++) if (S.sub[i].t0 > t + 0.05f && S.sub[i].t0 < to) to = S.sub[i].t0;
+        /* stop at the next video's start: starting one late means decoding forward from its first frame */
+        for (int i = 0; i < S.nvid; i++) if (!S.vid[i].started) {
+            float first = 1e9f;
+            for (int k = 0; k < S.nobj; k++) if (S.obj[k].img == S.vid_img[i] && S.obj[k].t_show < first) first = S.obj[k].t_show;
+            if (first > t && first < to) to = first;
+        }
+        scene_seek(to); t = to;
+        skip_at = now_s() + 0.15;
+    }
+    /* autosave at the start of a line, at most every 30 s: HOME quits at once (SDL's exit callback), so this is
+       what "resume where you left off" (Continue on the title screen) comes back to */
+    {
+        static const Sub *last_sub; static double last_auto; static int last_stamp = -1;
+        if (last_stamp != tex_stamp) { last_stamp = tex_stamp; last_sub = NULL; } /* S is reused by every scene */
+        const Sub *cur = sub_at(t);
+        if (cur && cur != last_sub) backlog_add(cur);
+        if (cur && cur != last_sub && !held[B_R] && now_s() - last_auto > 30 && can_pause()) {
+            char d[96]; float tp; save_point(t, &tp, d, sizeof d); slot_write(0, S.label, tp, d); last_auto = now_s();
+        }
+        last_sub = cur;
+    }
+    { /* preload what comes next: the jump target in the scene's last 10 s, every option once the phone is up */
+        static int pf_stamp = -1, pf_menu = -1;
+        if (pf_stamp != tex_stamp && !strcmp(S.next_kind, "jump") && t > S.length - 10) { pf_stamp = tex_stamp; preload_scene(S.next); }
+        if (menu_open && pf_menu != tex_stamp) { pf_menu = tex_stamp; for (int i = 0; i < nopts; i++) preload_scene(opts[i].target); }
+    }
+    scene_events(t);
+    if (!menu_open && t >= S.length) scene_mark_seen(S.label);
+    if (!menu_open && t >= S.length) {
+        if (!strcmp(S.next_kind, "menu")) { menu_load(S.next); menu_open = 1; menu_t0 = now_s(); }
+        else if (!strcmp(S.next_kind, "jump")) {
+            char target[64]; snprintf(target, sizeof target, "%s", S.next); /* S is cleared while loading */
+            start_scene_at(target, 0);
+            if (state == ST_GAME && S.label[0] && can_pause()) slot_write(0, S.label, 0, S.label);
+            return;
+        } else { go_main_menu(); return; }
+    }
+    if (menu_open && nopts == 0) { logf_("menu %s has no options, back to the title screen\n", S.next); go_main_menu(); return; }
+    if (menu_open) {
+        if (pressed[B_UP]) sel = (sel + nopts - 1) % nopts;
+        if (pressed[B_DOWN]) sel = (sel + 1) % nopts;
+        if (pressed[B_OK] && now_s() - menu_t0 > 0.25) {
+            sfx("PhoneSelect");
+            char target[64]; snprintf(target, sizeof target, "%s", opts[sel].target);
+            start_scene_at(target, 0);
+            if (state == ST_GAME && S.label[0] && can_pause()) slot_write(0, target, 0, target);
+            return;
+        }
+    }
+    draw_scene(t);
+    if (!strcmp(S.label, "start") || (end_seen_before && !strncmp(S.label, "end_", 4))) PROMPTS("cross", "Skip");
+    else if (menu_open) PROMPTS("dpad_ud", "Choose", "cross", "Select");
+    else if (can_skip && t < 4) { prompts_y = 4; PROMPTS("r", "Hold to skip"); prompts_y = 252; }
+}
+
+/* ---------------------------------------------------------------- backlog */
+static void backlog_frame(void) {
+    draw_scene(scene_t());
+    fill(0, 0, 480, 272, 0, 0, 0, 200);
+    text_draw(&f_ui, 40, Y_OFF + 10, "Backlog", NULL, C_WHITE, 255);
+    /* sub_scroll = entries hidden below (0 = newest at the bottom) */
+    if (pressed[B_UP] && sub_scroll < blog_n - 1) sub_scroll++;
+    if (pressed[B_DOWN] && sub_scroll > 0) sub_scroll--;
+    const Font *f = &f_choice;
+    int pitch = f->line_h + 1, y = 240;
+    for (int k = sub_scroll; k < blog_n && y > 36; k++) {
+        int i = (blog_head + NLOG - 1 - k) % NLOG;
+        int lines = text_wrap(f, 0, 0, 380, pitch, blog[i].text, C_WHITE, 0, 0, 0);
+        int h = lines * pitch + (blog[i].who[0] ? pitch : 0);
+        y -= h + 6;
+        if (y < 34 && k > sub_scroll) break;
+        if (y < 34) y = 34; /* one entry taller than the screen: show its start */
+        int yy = y;
+        if (blog[i].who[0]) { text_draw(f, 50, Y_OFF + yy, blog[i].who, NULL, C_HOVER, 255); yy += pitch; }
+        text_wrap(f, 50, Y_OFF + yy, 380, pitch, blog[i].text, k == 0 ? C_WHITE : (SDL_Color){0xc8, 0xc8, 0xc8, 255}, 1, 0, 0);
+    }
+    PROMPTS("dpad_ud", "Scroll", "circle", "Back");
+    if (pressed[B_L] || pressed[B_BACK] || pressed[B_START]) { game_paused = 0; set_state(ST_GAME); }
+}
+
+/* ---------------------------------------------------------------- pause menu */
+static const char *PAUSE_ITEMS[] = {"Resume", "Options", "Save", "Main Menu"};
+static void pause_frame(void) {
+    float t = scene_t();
+    draw_scene(t);
+    gui_draw("nvl", 0, 0, 1);
+    /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 */
+    float f = (float)st_time(); if (f > 1) f = 1;
+    float e = 1 - (1 - f) * (1 - f) * (1 - f);
+    float lw = 145, lh = 99, xa = 1.2f + (0.88f - 1.2f) * e;
+    SDL_FRect d = {(480 - lw) * xa, (270 - lh) * 0.2f + Y_OFF, lw, lh};
+    Gui *g = gui_get("logo");
+    if (g->te) { SDL_SetTextureAlphaMod(g->te->tex, (Uint8)(e * 255)); SDL_RenderCopyF(ren, g->te->tex, NULL, &d); }
+    int n = 4;
+    if (pressed[B_UP]) { sub_sel = (sub_sel + n - 1) % n; sfx("MainMenuRollover"); }
+    if (pressed[B_DOWN]) { sub_sel = (sub_sel + 1) % n; sfx("MainMenuRollover"); }
+    for (int i = 0; i < n; i++) {
+        if (i == sub_sel) hl_bar(193, Y_OFF + 92 + i * 18 - 1, text_w(&f_ui, PAUSE_ITEMS[i], NULL) + 12, 18, 0xff, 0xff, 0xff, 40);
+        if (i == sub_sel) fill(193, Y_OFF + 92 + i * 18 + 2, 2, 12, 0x66, 0xc1, 0xe0, 255);
+        text_draw(&f_ui, 199, Y_OFF + 92 + i * 18, PAUSE_ITEMS[i], NULL, i == sub_sel ? C_HOVER : (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
+    }
+    { /* clock and battery, top right */
+        char info[64]; int secs, pct; SDL_PowerState ps = SDL_GetPowerInfo(&secs, &pct);
+        time_t now = time(NULL); struct tm *tm = localtime(&now);
+        int k = tm ? (int)strftime(info, sizeof info, "%H:%M", tm) : 0; info[k] = 0;
+        if (pct >= 0) {
+            k += snprintf(info + k, sizeof info - k, "   Battery %d%%", pct);
+            if (ps == SDL_POWERSTATE_CHARGING) snprintf(info + k, sizeof info - k, " (charging)");
+            else if (secs > 0) snprintf(info + k, sizeof info - k, " (%d:%02d left)", secs / 3600, secs / 60 % 60);
+        }
+        text_draw(&f_small, 470 - text_w(&f_small, info, NULL), Y_OFF + 6, info, NULL,
+                  pct >= 0 && pct <= 15 && ps != SDL_POWERSTATE_CHARGING ? (SDL_Color){0xff, 0x70, 0x70, 255} : (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
+    }
+    PROMPTS("cross", "Select", "circle", "Back");
+    if (pressed[B_START] || pressed[B_BACK] || (pressed[B_OK] && sub_sel == 0)) {
+        game_paused = 0; gui_release("nvl"); gui_release("logo"); set_state(ST_GAME); return;
+    }
+    if (pressed[B_OK]) {
+        sfx("MainMenuPress");
+        if (sub_sel == 1) { pause_return_state = ST_PAUSE; set_state(ST_OPTIONS); }
+        else if (sub_sel == 2) { slots_load(); set_state(ST_SAVE); sub_sel = 1; }
+        else if (sub_sel == 3) { gui_release("nvl"); gui_release("logo"); go_main_menu(); }
+    }
+}
+
+/* ---------------------------------------------------------------- save / load slots */
+static void slots_frame(int saving) {
+    if (saving) { draw_scene(scene_t()); gui_draw("nvl", 0, 0, 1); }
+    else { gui_draw("main_menu", 0, 0, 1); fill(0, 0, 480, 272, 0, 0, 0, 160); }
+    text_draw(&f_ui, 40, Y_OFF + 14, saving ? "Save" : "Load", NULL, C_WHITE, 255);
+    int first = saving ? 1 : 0;
+    int n = NSLOT - first;
+    if (pressed[B_UP]) { sub_sel = (sub_sel - first + n - 1) % n + first; sfx("MainMenuRollover"); }
+    if (pressed[B_DOWN]) { sub_sel = (sub_sel - first + 1) % n + first; sfx("MainMenuRollover"); }
+    if (sub_sel < first) sub_sel = first;
+    for (int i = first; i < NSLOT; i++) {
+        int y = Y_OFF + 40 + (i - first) * 31;
+        int on = i == sub_sel;
+        fill(36, y - 3, 408, 28, on ? 0x27 : 0x10, on ? 0x5b : 0x10, on ? 0x80 : 0x10, 200);
+        char head[96];
+        if (slots[i].used) {
+            time_t w = (time_t)slots[i].when; struct tm *tm = localtime(&w);
+            char ts[40] = ""; if (tm) strftime(ts, sizeof ts, "%b %d %Y, %H:%M", tm);
+            snprintf(head, sizeof head, "%s%s", i == 0 ? "Auto  -  " : "", ts);
+        } else snprintf(head, sizeof head, "%sempty slot", i == 0 ? "Auto  -  " : "");
+        text_draw(&f_small, 42, y - 1, head, NULL, on ? C_WHITE : C_GREY, 255);
+        if (slots[i].used) {
+            char d[64]; snprintf(d, sizeof d, "%.60s", slots[i].desc);
+            text_draw(&f_small, 42, y + 11, d, NULL, (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
+        }
+    }
+    if (saving) PROMPTS("cross", "Save", "circle", "Back"); else PROMPTS("cross", "Load", "circle", "Back");
+    if (pressed[B_BACK] || pressed[B_START]) { sfx("MainMenuPress"); set_state(saving ? ST_PAUSE : ST_MAIN); sub_sel = saving ? 2 : 1; return; }
+    if (pressed[B_OK]) {
+        sfx("MainMenuPress");
+        if (saving) { float tp; char d[96]; save_point(scene_t(), &tp, d, sizeof d); slot_write(sub_sel, S.label, tp, d); }
+        else if (slots[sub_sel].used) { load_slot(sub_sel); }
+    }
+}
+
+/* ---------------------------------------------------------------- options */
+static void options_frame(void) {
+    int from_game = pause_return_state == ST_PAUSE;
+    if (from_game) { draw_scene(scene_t()); gui_draw("nvl", 0, 0, 1); }
+    else { gui_draw("main_menu", 0, 0, 1); fill(0, 0, 480, 272, 0, 0, 0, 160); }
+    text_draw(&f_ui, 40, Y_OFF + 14, "Options", NULL, C_WHITE, 255);
+    const char *labels[] = {"Scene Volume", "UI Volume", "Text Size", "Text Box", "Return"};
+    float *vals[] = {&vol_scene, &vol_ui};
+    if (pressed[B_UP]) { sub_sel = (sub_sel + 4) % 5; sfx("MainMenuRollover"); }
+    if (pressed[B_DOWN]) { sub_sel = (sub_sel + 1) % 5; sfx("MainMenuRollover"); }
+    for (int i = 0; i < 5; i++) {
+        int y = Y_OFF + 50 + i * 31; /* leaves room for the text-size preview box */
+        if (i == sub_sel) { hl_bar(52, y - 4, 358, 24, 0xff, 0xff, 0xff, 40); fill(52, y + 2, 2, 12, 0x66, 0xc1, 0xe0, 255); }
+        text_draw(&f_ui, 60, y, labels[i], NULL, i == sub_sel ? C_HOVER : (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
+        if (i < 2) {
+            fill(200, y + 6, 200, 6, 0x55, 0x55, 0x55, 255);
+            fill(200, y + 6, (int)(200 * *vals[i]), 6, i == sub_sel ? 0x66 : 0xaa, i == sub_sel ? 0xc1 : 0xaa, i == sub_sel ? 0xe0 : 0xaa, 255);
+        } else if (i == 2 || i == 3) {
+            static const char *sz[2][3] = {{"Small", "Medium", "Large"}, {"Solid", "75%", "50%"}};
+            int cur = i == 2 ? text_size : box_alpha;
+            for (int k = 0; k < 3; k++)
+                text_draw(&f_ui, 200 + k * 70, y, sz[i - 2][k], NULL, k == cur ? (i == sub_sel ? C_HOVER : C_WHITE) : (SDL_Color){0x70, 0x70, 0x70, 255}, 255);
+        }
+    }
+    if (sub_sel == 2 || sub_sel == 3) {
+        int *v = sub_sel == 2 ? &text_size : &box_alpha;
+        if (pressed[B_LEFT] && *v > 0) { (*v)--; sfx("MainMenuRollover"); }
+        if (pressed[B_RIGHT] && *v < 2) { (*v)++; sfx("MainMenuRollover"); }
+    }
+    if (sub_sel < 2) {
+        float *v = vals[sub_sel];
+        if (pressed[B_LEFT]) { *v -= 0.1f; if (*v < 0) *v = 0; if (sub_sel == 1) sfx("MainMenuRollover"); }
+        if (pressed[B_RIGHT]) { *v += 0.1f; if (*v > 1) *v = 1; if (sub_sel == 1) sfx("MainMenuRollover"); }
+    }
+    PROMPTS("dpad_lr", "Adjust", "circle", "Back");
+    if (from_game && (sub_sel == 2 || sub_sel == 3)) { /* preview the size on the current scene's text box */
+        const Sub *cur = sub_at(scene_t());
+        if (cur) draw_say(cur);
+    }
+    if (pressed[B_BACK] || pressed[B_START] || (pressed[B_OK] && sub_sel == 4)) {
+        persist_save(); sfx("MainMenuPress");
+        set_state(from_game ? ST_PAUSE : ST_MAIN); sub_sel = from_game ? 1 : 2;
+    }
+}
+
+/* ---------------------------------------------------------------- about */
+static char *about_txt;
+static void about_frame(void) {
+    gui_draw("game_menu", 0, 0, 1);
+    gui_draw("about_feather", 0, 0, 1);
+    static int tab;
+    if (st_time() < 0.02) tab = 0;
+    const char *tabs[] = {"ABOUT", "ACTORS", "ARTISTS"};
+    if (pressed[B_LEFT]) { tab = (tab + 2) % 3; sub_scroll = 0; sfx("MainMenuRollover"); }
+    if (pressed[B_RIGHT]) { tab = (tab + 1) % 3; sub_scroll = 0; sfx("MainMenuRollover"); }
+    for (int i = 0; i < 3; i++)
+        text_draw(&f_ui, 40 + i * 70, Y_OFF + 14, tabs[i], NULL, i == tab ? C_BLACK : (SDL_Color){0x88, 0x88, 0x88, 255}, 255);
+    /* section text */
+    char key[16]; snprintf(key, sizeof key, "#%s\n", tabs[tab]);
+    const char *s = about_txt ? strstr(about_txt, key) : NULL;
+    if (s) {
+        s += strlen(key);
+        const char *e = strstr(s, "\n#"); if (!e) e = s + strlen(s);
+        char *sec = malloc(e - s + 1); memcpy(sec, s, e - s); sec[e - s] = 0;
+        if (pressed[B_DOWN]) sub_scroll++;
+        if (pressed[B_UP] && sub_scroll > 0) sub_scroll--;
+        if (tab == 1) { /* two columns */
+            int y = Y_OFF + 40, line = 0, nl = 0;
+            for (const char *c = sec; *c; c++) if (*c == '\n') nl++;
+            int fit = (250 - 40) / 12 + 1;
+            if (sub_scroll > nl + 1 - fit) sub_scroll = nl + 1 > fit ? nl + 1 - fit : 0;
+            for (char *l = strtok(sec, "\n"); l; l = strtok(NULL, "\n"), line++) {
+                if (line < sub_scroll) continue;
+                if (y > 250) break;
+                char *tabc = strchr(l, '\t');
+                if (tabc) { *tabc = 0; text_draw(&f_small, 150, y, tabc + 1, NULL, C_BLACK, 255); }
+                text_draw(&f_small, 40, y, l, NULL, C_BLACK, 255);
+                y += 12;
+            }
+        } else {
+            int total = text_wrap(&f_small, 40, Y_OFF + 40, 220, 13, sec, C_BLACK, 0, 0, 0);
+            if (sub_scroll > total - 16) sub_scroll = total > 16 ? total - 16 : 0; /* stop once the end is visible */
+            text_wrap(&f_small, 40, Y_OFF + 40, 220, 13, sec, C_BLACK, 1, sub_scroll, 16);
+        }
+        free(sec);
+    }
+    PROMPTS("dpad_lr", "Tab", "dpad_ud", "Scroll", "circle", "Back");
+    if (pressed[B_BACK] || pressed[B_START] || pressed[B_OK]) { sfx("MainMenuPress"); gui_release("game_menu"); gui_release("about_feather"); set_state(ST_MAIN); sub_sel = 3; }
+}
+
+/* ---------------------------------------------------------------- ending tracker (the phone) */
+typedef struct { char id[8], from[32], preview[64]; char *text; } EndingInfo;
+static EndingInfo endinfo[NEND]; static int nendinfo;
+static void endings_load(void) {
+    char p[512]; snprintf(p, sizeof p, "%s/endings.txt", g_assets);
+    FILE *f = fopen(p, "r"); if (!f) return;
+    static char line[4096];
+    while (nendinfo < NEND && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, "E ", 2)) continue;
+        char *a = line + 2, *b = strchr(a, '\t'); if (!b) continue; *b++ = 0;
+        char *c = strchr(b, '\t'); if (!c) continue; *c++ = 0;
+        char *d = strchr(c, '\t'); if (!d) continue; *d++ = 0;
+        EndingInfo *e = &endinfo[nendinfo++];
+        snprintf(e->id, sizeof e->id, "%s", a); snprintf(e->from, sizeof e->from, "%s", b); snprintf(e->preview, sizeof e->preview, "%s", c);
+        e->text = strdup(d);
+        for (char *x = e->text; (x = strstr(x, "\\n")); ) { *x = '\n'; memmove(x + 1, x + 2, strlen(x + 2) + 1); }
+    }
+    fclose(f);
+}
+static const EndingInfo *ending_info(const char *id) { for (int i = 0; i < nendinfo; i++) if (!strcmp(endinfo[i].id, id)) return &endinfo[i]; return NULL; }
+
+static int tracker_open_msg = -1, tracker_popup;
+static void tracker_frame(void) {
+    /* layout from the original screen (1080p px / 4): list viewport x 260 y 230, rows 70 tall, text x+25 */
+    gui_draw("et_pda", 0, 0, 1);
+    gui_draw("et_base", 0, 0, 1);
+    SDL_Color hdr = {255, 255, 255, 255}, out = {0x23, 0x70, 0xbe, 255};
+    char cnt[16]; snprintf(cnt, sizeof cnt, "%d/15", nseen);
+    for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 101 + dx, Y_OFF + 32 + dy, cnt, NULL, out, 255);
+    text_draw(&f_joy, 101, Y_OFF + 32, cnt, NULL, hdr, 255);
+    const char *secret = nseen == NEND ? "1/1" : "0/1";
+    for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 172 + dx, Y_OFF + 32 + dy, secret, NULL, out, 255);
+    text_draw(&f_joy, 172, Y_OFF + 32, secret, NULL, hdr, 255);
+    time_t now = time(NULL); char clk[16]; strftime(clk, sizeof clk, "%I:%M %p", localtime(&now));
+    text_draw(&f_joy, 310, Y_OFF + 15, clk, NULL, (SDL_Color){0, 0, 0xcc, 255}, 255);
+
+    int nrows = nseen + (nseen == NEND ? 1 : 0);
+    if (tracker_open_msg < 0) {
+        if (nrows && !tracker_popup && pressed[B_UP]) { sub_sel = (sub_sel + nrows - 1) % nrows; sfx("Phone_button"); }
+        if (nrows && !tracker_popup && pressed[B_DOWN]) { sub_sel = (sub_sel + 1) % nrows; sfx("Phone_button"); }
+        if (sub_sel < sub_scroll) sub_scroll = sub_sel;
+        if (sub_sel >= sub_scroll + 8) sub_scroll = sub_sel - 7;
+        for (int r = sub_scroll; r < nrows && r < sub_scroll + 9; r++) {
+            int y = Y_OFF + 57 + (r - sub_scroll) * 17;
+            int on = r == sub_sel;
+            if (on) gui_draw("et_highlight", 65, (float)(y - Y_OFF), 1);
+            SDL_Color c = on ? C_WHITE : C_BLACK;
+            if (nseen == NEND && r == 0) { text_draw(&f_text, 71, y + 3, "UNKNOWN          VIDEO MESSAGE", NULL, c, 255); continue; }
+            int idx = nseen - 1 - (r - (nseen == NEND ? 1 : 0));
+            const EndingInfo *ei = ending_info(seen_endings[idx]);
+            if (!ei) continue;
+            text_draw(&f_text, 71, y + 3, ei->from, NULL, c, 255);
+            text_draw(&f_text, 172, y + 3, ei->preview, NULL, c, 255);
+        }
+    } else {
+        const EndingInfo *ei = ending_info(seen_endings[tracker_open_msg]);
+        if (ei) {
+            if (pressed[B_DOWN]) sub_scroll++;
+            if (pressed[B_UP] && sub_scroll > 0) sub_scroll--;
+            int total = text_wrap(&f_text, 0, 0, 318, 13, ei->text, C_BLACK, 0, 0, 0);
+            if (sub_scroll > total - 12) sub_scroll = total > 12 ? total - 12 : 0; /* stop once the end is visible */
+            text_wrap(&f_text, 68, Y_OFF + 57, 318, 13, ei->text, C_BLACK, 1, sub_scroll, 12);
+        }
+    }
+    gui_draw("et_back", 66, 226, 1);
+    gui_draw("et_overlay", 0, 0, 1);
+    gui_draw("et_faceplate", 0, 0, 1);
+    if (tracker_popup) {
+        gui_draw("et_bubble", 212, 29, 1);
+        text_draw(&f_ui, 270, Y_OFF + 105, "OK FUCK OFF", NULL, (SDL_Color){0xff, 0x7c, 0xc0, 255}, 255);
+        PROMPTS("cross", "OK");
+        if (pressed[B_OK] || pressed[B_BACK]) { tracker_popup = 0; seen_tip = 1; persist_save(); }
+        return;
+    }
+    if (tracker_open_msg >= 0) PROMPTS("dpad_ud", "Scroll", "circle", "Back");
+    else if (nseen < NEND) PROMPTS("select", "Hint", "cross", "Open", "circle", "Back");
+    else PROMPTS("cross", "Open", "circle", "Back");
+    if (pressed[B_SELECT] && nseen < NEND) tracker_popup = 1; /* the original shows the tip when hovering "0/1" */
+    if (pressed[B_BACK] || pressed[B_START]) {
+        if (tracker_open_msg >= 0) { tracker_open_msg = -1; sfx("Phone_button"); sub_scroll = 0; }
+        else { sfx("Phone_close"); set_state(ST_MAIN); sub_sel = 5; }
+        return;
+    }
+    if (pressed[B_OK] && tracker_open_msg < 0 && nrows) {
+        sfx("Phone_button");
+        if (nseen == NEND && sub_sel == 0) { snd_stop(S_BGM, 1.5f); release_menu_gui(); set_state(ST_GAME); start_scene_at("scene_0999", 0); return; }
+        tracker_open_msg = nseen - 1 - (sub_sel - (nseen == NEND ? 1 : 0));
+        sub_scroll = 0;
+    }
+}
+
+/* ---------------------------------------------------------------- main menu */
+static const char *MM[] = {"newgame", "continue", "options", "about", "exit"};
+static Video nm_vid;
+static void main_frame(void) {
+    if (nm_pending) { /* "new message" animation, pre-composited over the menu (tools/assets.py conv_newmessage) */
+        if (!nm_vid.open) { if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
+        video_update(&nm_vid, st_time());
+        video_draw_full(&nm_vid, 1);
+        PROMPTS("cross", "Skip");
+        if (nm_vid.ended || pressed[B_OK]) { video_close(&nm_vid); nm_pending = 0; state_t0 = now_s(); pressed[B_OK] = 0; }
+        return;
+    }
+    gui_draw("main_menu", 0, 0, 1);
+    int has_phone = nseen > 0;
+    int n = 5 + has_phone;
+    if (pressed[B_UP] || pressed[B_LEFT]) { sub_sel = (sub_sel + n - 1) % n; sfx("MainMenuRollover"); }
+    if (pressed[B_DOWN] || pressed[B_RIGHT]) { sub_sel = (sub_sel + 1) % n; sfx("MainMenuRollover"); }
+    for (int i = 0; i < 5; i++) {
+        char nm[32]; snprintf(nm, sizeof nm, "%s%s", MM[i], i == sub_sel ? "_selected" : "");
+        gui_draw(nm, 0, 0, 1);
+    }
+    if (has_phone) {
+        /* text_access: xalign .925 yalign .9, idle_rotate 0..3 deg (2 s period) */
+        Gui *g = gui_get("text_access");
+        float ph = (float)fmod(st_time(), 2.0); float rot = ph < 1 ? 3 * ph : 3 * (2 - ph);
+        SDL_FRect d = {(480 - g->w) * 0.925f, (270 - g->h) * 0.9f + Y_OFF, (float)g->w, (float)g->h};
+        if (g->te) {
+            SDL_SetTextureAlphaMod(g->te->tex, 255);
+            if (sub_sel == 5) SDL_SetTextureColorMod(g->te->tex, 255, 255, 255); else SDL_SetTextureColorMod(g->te->tex, 225, 225, 225);
+            SDL_RenderCopyExF(ren, g->te->tex, NULL, &d, rot, NULL, SDL_FLIP_NONE);
+            SDL_SetTextureColorMod(g->te->tex, 255, 255, 255);
+        }
+        if (sub_sel == 5) { SDL_SetRenderDrawColor(ren, 0x66, 0xc1, 0xe0, 255); SDL_FRect r = {d.x - 2, d.y - 2, d.w + 4, d.h + 4}; SDL_RenderDrawRectF(ren, &r); }
+        if (new_ending && fmod(st_time(), 0.8) < 0.5) fill((int)(d.x + d.w - 8), (int)d.y - 2, 9, 9, 0xff, 0x3b, 0x9a, 255);
+    }
+    /* main_logo_transform: xalign .7 yalign .3, 696x474 <-> 754x513 (easein .35, linear 1.5, repeat) */
+    {
+        float ph = (float)fmod(st_time(), 1.85), s;
+        if (ph < 0.35f) { float f = ph / 0.35f; f = 1 - (1 - f) * (1 - f) * (1 - f); s = 1.2f + 0.1f * f; }
+        else s = 1.3f - 0.1f * ((ph - 0.35f) / 1.5f);
+        float w = 580 * s * VS, h = 395 * s * VS;
+        Gui *g = gui_get("logo");
+        SDL_FRect d = {480 * 0.7f - w / 2, 270 * 0.3f - h / 2 + Y_OFF, w, h};
+        if (g->te) { SDL_SetTextureAlphaMod(g->te->tex, 255); SDL_RenderCopyF(ren, g->te->tex, NULL, &d); }
+    }
+    if (slots[0].used) {
+        PROMPTS("cross", "Select", "triangle", "Resume");
+        if (pressed[B_TRI]) { sfx("MainMenuPress"); if (new_ending) { new_ending = 0; persist_save(); } load_slot(0); return; }
+    } else PROMPTS("cross", "Select");
+    if (pressed[B_OK]) {
+        sfx(sub_sel == 5 ? "Phone_slide" : "MainMenuPress");
+        if (sub_sel != 5 && new_ending) { new_ending = 0; persist_save(); }
+        switch (sub_sel) {
+        case 0: new_game(); break;
+        case 1: slots_load(); set_state(ST_LOAD); break;
+        case 2: pause_return_state = ST_MAIN; set_state(ST_OPTIONS); break;
+        case 3: set_state(ST_ABOUT); break;
+        case 4: set_state(ST_QUIT); break;
+        case 5: new_ending = 0; persist_save(); tracker_open_msg = -1; tracker_popup = !seen_tip; set_state(ST_TRACKER); break;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- splash */
+static void splash_frame(void) {
+    double t = st_time();
+    if (!splash.open) {
+        if (video_open(&splash, "logosplash.webm", 0) != 0) { go_main_menu(); return; }
+        clock_run = 0;
+        if (splash.has_audio) snd_play(S_MOV, "video/logosplash.mp3", 0, 0);
+        state_t0 = now_s(); t = 0;
+    }
+    video_update(&splash, t);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren);
+    video_draw_full(&splash, 1);
+    PROMPTS("cross", "Skip");
+    if (splash.ended || pressed[B_OK] || pressed[B_START]) { snd_stop(S_MOV, 0); video_close(&splash); go_main_menu(); }
+}
+
+/* ================================================================ tests */
+/* every scene: load timeline + textures, report time and texture memory; PSP heap stats when available */
+static void scene_test(void) {
+    char p[512]; snprintf(p, sizeof p, "%s/tl/menus.txt", g_assets);
+    FILE *f = fopen(p, "r");
+    char line[256]; char labels[200][64]; int nl = 0;
+    /* collect labels from NEXT/OPT targets plus start: walk the graph breadth-first */
+    snprintf(labels[nl++], 64, "start");
+    for (int i = 0; i < nl && nl < 200; i++) {
+        snprintf(p, sizeof p, "%s/tl/%s.tl", g_assets, labels[i]);
+        FILE *t = fopen(p, "r"); if (!t) continue;
+        char kind[16], target[64];
+        while (fgets(line, sizeof line, t)) if (sscanf(line, "NEXT %15s %63s", kind, target) == 2) {
+            if (!strcmp(kind, "jump")) { int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], target); if (!dup && nl < 199) snprintf(labels[nl++], 64, "%s", target); }
+            else if (!strcmp(kind, "menu") && f) {
+                rewind(f); int in = 0;
+                while (fgets(line, sizeof line, f)) {
+                    line[strcspn(line, "\n")] = 0;
+                    if (!strncmp(line, "MENU ", 5)) { in = !strcmp(line + 5, target); continue; }
+                    char tg[64];
+                    if (in && sscanf(line, "OPT %63s", tg) == 1) { int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], tg); if (!dup && nl < 200) snprintf(labels[nl++], 64, "%s", tg); }
+                }
+            }
+        }
+        fclose(t);
+    }
+    if (f) fclose(f);
+    snprintf(labels[nl++], 64, "scene_0999");
+    double worst = 0; char worst_l[64] = "";
+    for (int i = 0; i < nl; i++) {
+        if (scene_load(labels[i]) != 0) { logf_("SCENETEST FAIL %s\n", labels[i]); continue; }
+        for (int k = 0; k < S.nimg; k++) if (!S.img[k].solid && !S.img[k].movie && !S.img[k].te) logf_("SCENETEST missing image in %s (img %d)\n", labels[i], k);
+        if (strcmp(S.vo, "-")) { char ap[512]; asset_path(ap, sizeof ap, S.vo); if (!file_exists(ap)) logf_("SCENETEST missing vo %s\n", ap); }
+        for (int k = 0; k < S.namb; k++) if (S.amb[k].play) { char ap[512]; asset_path(ap, sizeof ap, S.amb[k].file); if (!file_exists(ap)) logf_("SCENETEST missing amb %s\n", ap); }
+        /* draw a few frames through the scene to exercise rendering */
+        for (float t = 0; t < S.length; t += S.length / 4) { draw_scene(t); SDL_RenderPresent(ren); }
+        if (last_load_ms > worst) { worst = last_load_ms; snprintf(worst_l, sizeof worst_l, "%s", labels[i]); }
+    }
+#ifdef __PSP__
+    struct mallinfo mi = mallinfo();
+    logf_("SCENETEST heap: arena %d KB, in use %d KB, free %d KB; max free block %d KB\n", mi.arena / 1024, mi.uordblks / 1024,
+          mi.fordblks / 1024, (int)(sceKernelMaxFreeMemSize() / 1024));
+#endif
+    logf_("SCENETEST DONE %d scenes, slowest load %.0f ms (%s), texture peak %ld KB\n", nl, worst, worst_l, tex_bytes_peak / 1024);
+}
+
+/* screenshot of the presented frame (after SDL_RenderPresent on PSP: read the display framebuffer) */
+static void take_shot(const char *name) {
+    char out[128]; snprintf(out, sizeof out, "shot_%s.png", name);
+    static unsigned char px[SCREEN_W * SCREEN_H * 4];
+#ifdef __PSP__
+    void *top; int bw, fmt;
+    sceDisplayWaitVblankStart();
+    sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_IMMEDIATE);
+    unsigned char *vram = (unsigned char *)((unsigned)top | 0x40000000); /* uncached */
+    for (int y = 0; y < SCREEN_H; y++) for (int x = 0; x < SCREEN_W; x++) {
+        unsigned char *d = px + (y * SCREEN_W + x) * 4;
+        if (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888) { memcpy(d, vram + (y * bw + x) * 4, 4); }
+        else { unsigned v = ((unsigned short *)vram)[y * bw + x];
+               d[0] = (v & 31) << 3; d[1] = ((v >> 5) & 63) << 2; d[2] = ((v >> 11) & 31) << 3; /* 565, R low */ }
+        d[3] = 255;
+    }
+#else
+    int ow, oh; SDL_GetRendererOutputSize(ren, &ow, &oh);
+    unsigned char *full = malloc((size_t)ow * oh * 4);
+    SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_ABGR8888, full, ow * 4);
+    for (int y = 0; y < SCREEN_H; y++) for (int x = 0; x < SCREEN_W; x++)
+        memcpy(px + (y * SCREEN_W + x) * 4, full + ((size_t)(y * oh / SCREEN_H) * ow + (x * ow / SCREEN_W)) * 4, 4);
+    free(full);
+#endif
+    stbi_write_png(out, SCREEN_W, SCREEN_H, 4, px, SCREEN_W * 4);
+    logf_("SHOT %s\n", out);
+}
+
+/* ================================================================ main */
+int main(int argc, char **argv) {
+    const char *label = NULL, *shots = NULL;
+    int scenetest = 0, jumptest = 0;
+#ifdef __PSP__
+    scePowerSetClockFrequency(333, 333, 166);
+    snprintf(g_assets, sizeof g_assets, ".");
+    g_log = fopen("player.log", "w");
+    logf_("start\n");
+    sceCtrlSetSamplingCycle(0);
+    sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
+    scenetest = file_exists("scenetest");
+    script_f = fopen("inputscript.txt", "r");
+    if (file_exists("autostart.txt")) { static char l[64]; FILE *a = fopen("autostart.txt", "r"); if (fscanf(a, "%63s", l) == 1) label = l; fclose(a); }
+    (void)argc; (void)argv;
+#else
+    snprintf(g_assets, sizeof g_assets, "%s", argc > 1 ? argv[1] : "build/assets");
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--shots") && i + 1 < argc) shots = argv[++i];
+        else if (!strcmp(argv[i], "--scenetest")) scenetest = 1;
+        else if (!strcmp(argv[i], "--jumptest")) jumptest = 1;
+        else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_f = fopen(argv[++i], "r");
+        else label = argv[i];
+    }
+#endif
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) die("SDL_Init: %s\n", SDL_GetError());
+    mpg123_init();
+    int scale = 1;
+#ifndef __PSP__
+    scale = (shots || scenetest) ? 1 : 2;
+#endif
+    SDL_Window *win = SDL_CreateWindow("Class of '09", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * scale, SCREEN_H * scale,
+                                       (shots || scenetest) ? SDL_WINDOW_HIDDEN : 0);
+    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | ((shots || scenetest) ? 0 : SDL_RENDERER_PRESENTVSYNC));
+    SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    SDL_RendererInfo ri; SDL_GetRendererInfo(ren, &ri);
+    for (Uint32 i = 0; i < ri.num_texture_formats; i++) if (ri.texture_formats[i] == SDL_PIXELFORMAT_BGR565) fmt565 = SDL_PIXELFORMAT_BGR565;
+    for (Uint32 i = 0; i < ri.num_texture_formats; i++) if (ri.texture_formats[i] == SDL_PIXELFORMAT_RGB565) fmt565 = SDL_PIXELFORMAT_RGB565;
+    logf_("renderer %s, 565 format %s\n", ri.name, SDL_GetPixelFormatName(fmt565));
+#ifdef __PSP__
+    avc_log = logf_;
+    hw_guard_init();
+    power_init();
+#endif
+    yuv_lut_init();
+
+    crops_load(); gui_manifest();
+    font_load(&f_dlg_s[0], "dialogue"); font_load(&f_dlg_s[1], "dialogue_1"); font_load(&f_dlg_s[2], "dialogue_2");
+    font_load(&f_choice_s[0], "choice"); font_load(&f_choice_s[1], "choice_1"); font_load(&f_choice_s[2], "choice_2");
+    font_load(&f_name, "name");
+    font_load(&f_ui, "ui"); font_load(&f_small, "ui_small"); font_load(&f_text, "texting"); font_load(&f_joy, "joystix");
+    gui_get("textbox")->te->keep = 1; gui_get("choice_window")->te->keep = 1;
+    persist_load(); slots_load(); endings_load();
+    pf_init();
+    {
+        char p[512]; snprintf(p, sizeof p, "%s/about.txt", g_assets);
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+            if (n > 0 && (about_txt = malloc((size_t)n + 1))) about_txt[fread(about_txt, 1, (size_t)n, f)] = 0;
+            fclose(f);
+        }
+    }
+
+    if (shots) {
+        /* deterministic render of given timestamps -> PNG (for comparison with Ren'Py reference frames) */
+        if (scene_load(label ? label : "scene_0002") != 0) return 1;
+        SDL_Texture *target = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+        char buf[1024]; snprintf(buf, sizeof buf, "%s", shots);
+        for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
+            float t = (float)atof(tok);
+            SDL_SetRenderTarget(ren, target);
+            for (int i = 0; i < S.nvid; i++) { /* movies: show the frame for t */
+                float first = 1e9f;
+                for (int k = 0; k < S.nobj; k++) if (S.obj[k].img == S.vid_img[i] && S.obj[k].t_show < first) first = S.obj[k].t_show;
+                if (t >= first) video_update(&S.vid[i], t - first);
+            }
+            draw_scene(t);
+            static unsigned char px[SCREEN_W * SCREEN_H * 4];
+            SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_ABGR8888, px, SCREEN_W * 4);
+            char out[256]; snprintf(out, sizeof out, "shot_%s_%07.3f.png", S.label, t);
+#ifndef __PSP__
+            stbi_write_png(out, SCREEN_W, SCREEN_H, 4, px, SCREEN_W * 4);
+#endif
+            logf_("wrote %s\n", out);
+        }
+        SDL_Quit();
+        return 0;
+    }
+
+    if (audio_open() != 0) die("audio: %s\n", SDL_GetError());
+
+    if (scenetest) { scene_test(); SDL_Quit();
+#ifdef __PSP__
+        sceKernelExitGame();
+#endif
+        return 0; }
+
+#ifndef __PSP__
+    if (jumptest) {
+        /* every scene from just before its end, through the real game_frame: does it land where its NEXT says? */
+        DIR *d; struct dirent *de; char p[512]; snprintf(p, sizeof p, "%s/tl", g_assets);
+        int ok = 0, bad = 0;
+        if (!(d = opendir(p))) die("no tl dir\n");
+        while ((de = readdir(d))) {
+            char lab[64]; size_t n = strlen(de->d_name);
+            if (n < 4 || strcmp(de->d_name + n - 3, ".tl")) continue;
+            snprintf(lab, sizeof lab, "%.*s", (int)(n - 3), de->d_name);
+            set_state(ST_GAME); start_scene_at(lab, 0);
+            if (strcmp(S.label, lab)) { logf_("JUMPTEST FAIL %s: did not load\n", lab); bad++; continue; }
+            char kind[16], nxt[64]; snprintf(kind, sizeof kind, "%s", S.next_kind); snprintf(nxt, sizeof nxt, "%s", S.next);
+            char expect[64]; expect[0] = 0;
+            start_scene_at(lab, S.length > 0.3f ? S.length - 0.3f : 0);
+            double t0 = now_s(); int pressed_choice = 0;
+            while (now_s() - t0 < 4) {
+                input_poll(); memset(pressed, 0, sizeof pressed);
+                if (menu_open && nopts > 0 && !pressed_choice && now_s() - menu_t0 > 0.3) { snprintf(expect, sizeof expect, "%s", opts[0].target); pressed[B_OK] = 1; pressed_choice = 1; }
+                if (state == ST_GAME) game_frame(); else break;
+                SDL_RenderPresent(ren);
+                if (state == ST_GAME && strcmp(S.label, lab)) break;
+            }
+            const char *want = !strcmp(kind, "jump") ? nxt : !strcmp(kind, "menu") ? expect : NULL;
+            int good = want ? (state == ST_GAME && !strcmp(S.label, want)) : state == ST_MAIN;
+            if (good) ok++; else { bad++; logf_("JUMPTEST FAIL %s (%s %s): ended in state %d scene '%s'\n", lab, kind, nxt, state, S.label); }
+        }
+        closedir(d);
+        logf_("JUMPTEST DONE %d ok, %d failed\n", ok, bad);
+        SDL_Quit(); return bad != 0;
+    }
+#endif
+    if (label) { set_state(ST_GAME); start_scene_at(label, 0); }
+
+    double perf_t0 = now_s(), perf_last = 0, perf_sum = 0, perf_worst = 0, perf_work = 0; int perf_n = 0;
+    while (!quit_req && state != ST_QUIT) {
+#ifdef __PSP__
+        power_poll();
+#endif
+        input_poll();
+        double f0 = now_s();
+        SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+        SDL_RenderClear(ren);
+        switch (state) {
+        case ST_SPLASH: splash_frame(); break;
+        case ST_MAIN: main_frame(); break;
+        case ST_GAME: game_frame(); break;
+        case ST_PAUSE: pause_frame(); break;
+        case ST_SAVE: slots_frame(1); break;
+        case ST_LOAD: slots_frame(0); break;
+        case ST_OPTIONS: options_frame(); break;
+        case ST_BACKLOG: backlog_frame(); break;
+        case ST_ABOUT: about_frame(); break;
+        case ST_TRACKER: tracker_frame(); break;
+        }
+        double work = now_s() - f0;
+#ifndef __PSP__
+        if (script_shot[0]) { take_shot(script_shot); script_shot[0] = 0; }
+#endif
+        SDL_RenderPresent(ren);
+#ifdef __PSP__
+        if (script_shot[0]) { take_shot(script_shot); script_shot[0] = 0; }
+#endif
+        /* perf log every 10 s: frame interval and CPU-side work per frame */
+        double nw = now_s();
+        if (perf_last > 0) { double dt = (nw - perf_last) * 1000; perf_sum += dt; if (dt > perf_worst) perf_worst = dt; perf_n++; }
+        perf_work += work * 1000; perf_last = nw;
+        if (nw - perf_t0 >= 10 && perf_n) {
+            logf_("perf state %d %s t=%.1f: %.1f fps, worst %.1f ms, work %.2f ms/frame, textures %ld KB\n", state,
+                  state == ST_GAME ? S.label : "-", state == ST_GAME ? scene_t() : 0.0, 1000.0 / (perf_sum / perf_n), perf_worst,
+                  perf_work / perf_n, tex_bytes_total / 1024);
+            perf_sum = perf_worst = perf_work = 0; perf_n = 0; perf_t0 = nw;
+        }
+    }
+    persist_save();
+#ifdef __PSP__
+    /* exiting with the Media Engine decoder still set up crashed the console */
+    if (hw_owner) video_close(hw_owner);
+    avc_global_finish();
+#endif
+    SDL_CloseAudioDevice(audio_dev);
+    SDL_Quit();
+#ifdef __PSP__
+    sceKernelExitGame();
+#endif
+    return 0;
+}

@@ -1,0 +1,38 @@
+# Never commit game content: no media, scripts, archives, fonts, converted assets or saves.
+*.webm
+*.mp4
+*.ogv
+*.mp3
+*.ogg
+*.opus
+*.wav
+*.h264
+*.pmf
+*.m1v
+*.c9t
+*.rpy
+*.rpyc
+*.rpa
+*.rpymc
+*.ttf
+*.TTF
+*.otf
+*.OTF
+*.log
+persist.txt
+saves/
+reference/
+build/
+work/
+port-work/
+__pycache__/
+.venv*/
+.DS_Store
+
+# kit's own capture mod is code, not game content
+!common/qa/zz_refcap.rpy
+!ports/class09/tools/refcap/zz_refcap.rpy
+
+# converter build outputs and downloaded ffmpeg
+ports/*/converter/dist/
+ports/*/converter/bin/

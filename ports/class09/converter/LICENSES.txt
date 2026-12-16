@@ -1,0 +1,26 @@
+Class of '09 PSP Converter
+==========================
+
+An unofficial fan project. It is not affiliated with or endorsed by the makers of Class of '09, or by Sony.
+It contains no part of the game: every file it produces is made on your computer from your own installed
+copy, which is only ever read. Please buy the game to use it.
+
+The converter is free software under the GNU General Public License v3 (it ships a GPL build of ffmpeg).
+Source code: see the project's repository.
+
+Components
+----------
+- Converter, conversion tools and the PSP player program: GPL-3.0 (this project).
+- ffmpeg / ffprobe (bundled executables, unmodified): GPL-3.0 builds including libx264 (GPL-2.0+) and
+  LAME (LGPL-2.0+). Source: https://ffmpeg.org (macOS build: https://ffmpeg.martin-riedl.de,
+  Windows build: https://github.com/BtbN/FFmpeg-Builds).
+- unrpyc (Ren'Py script decompiler): MIT License, (c) 2012-2024 Yuri K. Schlesner, CensoredUsername,
+  Jackmcbarn. Full text in licenses/unrpyc/LICENSE.
+- Python and its standard library: PSF License. Pillow: MIT-CMU (HPND). NumPy: BSD-3-Clause.
+  python-lz4: BSD-3-Clause. PyInstaller bootloader: GPL-2.0 with a bootloader exception.
+
+Inside the PSP player program (payload/DATA.PSP)
+------------------------------------------------
+- SDL2: zlib License. mpg123: LGPL-2.1 (its source and this project's build files are published, so the
+  program can be relinked against a modified mpg123). LZ4: BSD-2-Clause. pl_mpeg: MIT. stb_image: public
+  domain / MIT. PSPSDK: BSD-style license.

@@ -1,0 +1,199 @@
+"""Class of '09 PSP converter: turns the user's own copy of the game into a ready memory-stick folder.
+
+Nothing from the game ships with the converter. Every converted file is made here, on the user's machine, from
+their installed copy; the converter itself contains only our player program (payload/DATA.PSP), its PARAM.SFO,
+the conversion tools and the MIT-licensed unrpyc decompiler. The game folder is only ever read.
+
+    run(game_dir, out_dir, log=print, progress=None, cancel=None) -> path of PSP/GAME/CLASSOF09
+"""
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))  # PyInstaller unpack dir, or source dir
+TOOLS = HERE / "tools" if (HERE / "tools").exists() else HERE.parent / "tools"
+PAYLOAD = HERE / "payload"
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(HERE / "third_party" / "unrpyc"))
+
+GAME_ID = "CLASSOF09"
+# files a usable copy must have (relative to its game/ folder)
+REQUIRED = ["script.rpyc", "screens.rpyc", "images", "audio", "gui/main_menu.png", "gui/ClassOf09logo.png", "opening.webm",
+            "handwriting2.ttf", "FUTURA.TTF"]
+
+
+class Cancelled(Exception):
+    pass
+
+
+class ConvertError(Exception):
+    """A problem the user can fix (wrong folder, missing ffmpeg...): the message is shown as is."""
+
+
+# ---------------------------------------------------------------- finding things
+def find_game(path):
+    """The game/ folder inside whatever the user picked: the install folder, game/ itself, or a macOS .app."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise ConvertError(f"The folder {p} doesn't exist.")
+    cands = [p, p / "game"] + [Path(r) for r, d, f in os.walk(p) if "script.rpyc" in f and Path(r).name == "game"]
+    for c in cands:
+        if (c / "script.rpyc").is_file():
+            missing = [r for r in REQUIRED if not (c / r).exists()]
+            if missing:
+                raise ConvertError("This looks like Class of '09, but some files are missing:\n  " + "\n  ".join(missing)
+                                   + "\nTry verifying or reinstalling the game.")
+            return c
+    raise ConvertError(f"Couldn't find Class of '09 in {p}.\nPick the folder the game is installed in "
+                       "(the one containing the 'game' folder).")
+
+
+def find_ffmpeg():
+    """Bundled ffmpeg (next to the app) first, then one on PATH. Checks the encoders the conversion needs."""
+    exe = ".exe" if sys.platform == "win32" else ""
+    for d in (HERE / "bin", Path(sys.executable).parent, Path(sys.executable).parent / "bin"):
+        f, p = d / f"ffmpeg{exe}", d / f"ffprobe{exe}"
+        if f.is_file() and p.is_file():
+            break
+    else:
+        f, p = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not f or not p:
+            raise ConvertError("ffmpeg wasn't found. It should come with the converter; reinstall it, "
+                               "or install ffmpeg and make sure it is on your PATH.")
+        f, p = Path(f), Path(p)
+    kw = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+    enc = subprocess.run([str(f), "-hide_banner", "-encoders"], capture_output=True, text=True, **kw).stdout
+    need = [e for e in ("libx264", "libmp3lame", "mpeg1video") if e not in enc]
+    if need:
+        raise ConvertError(f"The ffmpeg at {f} is missing: {', '.join(need)}. A full (GPL) ffmpeg build is needed.")
+    return f, p
+
+
+# ---------------------------------------------------------------- steps
+def decompile(game, work, log, name="script"):
+    """<name>.rpyc -> work/decompiled/<name>.rpy (copied first: unrpyc writes next to its input)."""
+    import unrpyc
+    d = work / "decompiled"
+    d.mkdir(parents=True, exist_ok=True)
+    src = d / f"{name}.rpyc"
+    shutil.copy2(game / f"{name}.rpyc", src)
+    out = d / f"{name}.rpy"
+    if out.exists():
+        out.unlink()
+    ctx = unrpyc.Context()
+    unrpyc.decompile_rpyc(src, ctx, overwrite=True)
+    if ctx.state != "ok" or not out.exists():
+        log("\n".join(ctx.log_contents[-20:]))
+        raise ConvertError(f"Couldn't read the game's {name}.rpyc. Is this the original, unmodified game?")
+    return out
+
+
+def make_icons(game, media):
+    """XMB icon (144x80) and background (480x272) from the title screen art and logo."""
+    from PIL import Image, ImageEnhance, ImageFilter
+    media.mkdir(parents=True, exist_ok=True)
+    bg = Image.open(game / "gui" / "main_menu.png").convert("RGB")
+    logo = Image.open(game / "gui" / "ClassOf09logo.png").convert("RGBA")
+    # background: whole title art, a touch darker so XMB text stays readable
+    pic = bg.resize((480, 272), Image.LANCZOS)
+    ImageEnhance.Brightness(pic).enhance(0.85).save(media / "PIC1.PNG", optimize=True)
+    # icon: the art's right part with the logo big on it
+    icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
+    lg = logo.copy()
+    lg.thumbnail((118, 70), Image.LANCZOS)
+    icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
+    icon.filter(ImageFilter.UnsharpMask(1.0, 60, 1)).save(media / "ICON0.PNG", optimize=True)
+
+
+def write_pbp(out, sfo, icon0, pic1, data_psp):
+    """EBOOT.PBP: 'PBP' header with 8 section offsets, then PARAM.SFO, ICON0, ICON1, PIC0, PIC1, SND0, DATA.PSP, PSAR."""
+    parts = [Path(sfo).read_bytes(), Path(icon0).read_bytes(), b"", b"", Path(pic1).read_bytes(), b"",
+             Path(data_psp).read_bytes(), b""]
+    offs, pos = [], 8 + 4 * 8
+    for p in parts:
+        offs.append(pos)
+        pos += len(p)
+    with open(out, "wb") as f:
+        f.write(b"\x00PBP" + struct.pack("<I", 0x00010000) + struct.pack("<8I", *offs))
+        for p in parts:
+            f.write(p)
+
+
+def package(assets, media, dest, log):
+    """Copy the runtime files into PSP/GAME/CLASSOF09 (same selection as tools/package.sh); saves are kept."""
+    dest.mkdir(parents=True, exist_ok=True)
+    keep = 0
+    for src in assets.rglob("*"):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(assets)
+        name, top = rel.name, rel.parts[0]
+        if name.startswith("_") or top in ("saves",) or name in ("persist.txt", "hwvideo.txt") or name.endswith(".log"):
+            continue
+        if src.suffix == ".png" and top != "fonts":
+            continue  # images ship as .c9t
+        if src.suffix == ".m1v" and str(rel).replace("\\", "/") != "video/newmessage.m1v":
+            continue
+        t = dest / rel
+        t.parent.mkdir(parents=True, exist_ok=True)
+        if not t.exists() or t.stat().st_size != src.stat().st_size or t.stat().st_mtime < src.stat().st_mtime:
+            shutil.copy2(src, t)
+        keep += 1
+    write_pbp(dest / "EBOOT.PBP", PAYLOAD / "PARAM.SFO", media / "ICON0.PNG", media / "PIC1.PNG", PAYLOAD / "DATA.PSP")
+    log(f"Wrote {keep} files and EBOOT.PBP")
+
+
+def folder_size(p):
+    return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
+
+
+# ---------------------------------------------------------------- the whole run
+def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=False):
+    """Convert. progress(fraction 0..1, message); cancel() -> True to stop between items."""
+    t0 = time.time()
+    game = find_game(game_dir)
+    out = Path(out_dir).expanduser()
+    if str(out.resolve()).startswith(str(game.parent.resolve())):
+        raise ConvertError("Please choose an output folder outside the game's install folder.")
+    ffmpeg, ffprobe = find_ffmpeg()
+    work = out / ".c09-work"
+    work.mkdir(parents=True, exist_ok=True)
+    log(f"Game: {game}")
+    log(f"Output: {out}")
+
+    def prog(frac, msg):
+        if cancel and cancel():
+            raise Cancelled()
+        if progress:
+            progress(frac, msg)
+
+    prog(0.0, "Reading the game's script")
+    script = decompile(game, work, log)
+    screens = decompile(game, work, log, "screens")
+
+    prog(0.02, "Building scene timelines")
+    import extract
+    extract.configure(game, script, work / "story")
+    rep = extract.main(quiet=True)
+    log(rep[0])
+
+    import assets
+    assets.configure(game, work / "assets", work / "story" / "tl", ffmpeg, ffprobe,
+                     progress=lambda d, t, m: prog(0.05 + 0.90 * d / t, m), screens=screens)
+    assets.main([p.stem for p in (work / "story" / "tl").glob("*.tl")])
+
+    prog(0.96, "Making the XMB icon")
+    make_icons(game, work / "media")
+    prog(0.97, "Writing the PSP folder")
+    dest = out / "PSP" / "GAME" / GAME_ID
+    package(work / "assets", work / "media", dest, log)
+    if not keep_work:
+        shutil.rmtree(work, ignore_errors=True)
+    mb = folder_size(dest) / 1e6
+    log(f"Done in {(time.time() - t0) / 60:.0f} min: {dest} ({mb:.0f} MB)")
+    prog(1.0, "Done")
+    return dest
