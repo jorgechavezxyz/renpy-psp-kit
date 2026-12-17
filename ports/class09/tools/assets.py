@@ -72,7 +72,7 @@ def conv_image(rel):
     150x270 sprite costs 256x512 but its ~150x250 visible part only 256x256: cropping cuts texture memory ~2.6x.
     The offset and full size go to images/crop.txt so placement and rotation stay exact."""
     dst = out_name(rel)
-    key = str(dst.relative_to(OUT))
+    key = dst.relative_to(OUT).as_posix()  # same key on every OS (the runtime looks it up with /)
     if dst.exists() and key in CROPS:
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -90,7 +90,7 @@ def conv_image(rel):
 def load_crops():
     f = OUT / "images" / "crop.txt"
     if f.exists():
-        for line in f.read_text().splitlines():
+        for line in f.read_text(encoding="utf-8").splitlines():
             k, *v = line.split(" ")
             if len(v) == 6:
                 CROPS[k] = tuple(map(int, v))
@@ -102,12 +102,31 @@ def save_crops():
     f.write_text("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if k.startswith("images/")))
 
 
+def _mp3_info(src):
+    """(sample rate, channels, bit rate) of an MP3, or None for anything else."""
+    r = _run([FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate,channels,bit_rate",
+              "-of", "csv=p=0", str(src)], capture_output=True, text=True)
+    f = r.stdout.strip().split(",")
+    if len(f) != 4 or f[0] != "mp3" or not all(x.isdigit() for x in f[1:]):
+        return None
+    return int(f[1]), int(f[2]), int(f[3])
+
+
 def conv_audio(rel, mono=False):
     dst = out_name(rel)
     if dst.exists():
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    args = [FFMPEG, "-y", "-loglevel", "error", "-i", str(find_src(rel)), "-ar", "44100"]
+    src = find_src(rel)
+    # an MP3 already at or under the target bit rate is shipped as it is: re-encoding it could only add loss and
+    # bytes (15 of the voice tracks are 64 kbps / 22 kHz, which a 96 kbps / 44.1 kHz encode made 1.5x bigger).
+    # The runtime plays 44.1 and 22.05 kHz (upsampling the latter 2x).
+    info = _mp3_info(src)
+    if info and info[0] in (44100, 22050) and (info[1] == 1 or not mono) and info[2] <= (64000 if mono else 96000):
+        import shutil
+        shutil.copyfile(src, dst)
+        return
+    args = [FFMPEG, "-y", "-loglevel", "error", "-i", str(src), "-ar", "44100"]
     args += ["-ac", "1", "-b:a", "64k"] if mono else ["-b:a", "96k"]
     _run(args + [str(dst)], check=True)
 
@@ -197,12 +216,12 @@ def conv_video(src: Path):
 def conv_endings():
     """Ending-tracker texts from screens.rpy (Python dict literals) -> endings.txt for the runtime."""
     import ast, re
-    src = SCREENS.read_text()
+    src = SCREENS.read_text(encoding="utf-8")
     dicts = {}
     for key in ("endings_name", "endings_details", "ending_text"):
         m = re.search(r"default " + key + r" = (\{.*?\n    \})", src, re.S)
         dicts[key] = ast.literal_eval(m.group(1))
-    with open(OUT / "endings.txt", "w") as f:
+    with open(OUT / "endings.txt", "w", encoding="utf-8", newline="\n") as f:
         for e in sorted(dicts["ending_text"]):
             txt = dicts["ending_text"][e].replace("\n", "\\n")
             f.write(f"E {e}\t{dicts['endings_name'][e].rstrip()}\t{dicts['endings_details'][e]}\t{txt}\n")
@@ -211,13 +230,13 @@ def conv_endings():
 def conv_about():
     """About / Actors / Artists texts -> about.txt (sections start with '#', Ren'Py {tags} stripped)."""
     import re
-    src = SCREENS.read_text()
+    src = SCREENS.read_text(encoding="utf-8")
     strip = lambda t: re.sub(r"\{[^}]*\}", "", t).replace("\\n", "\n").strip("\n")
     about = re.search(r'screen about\(\):.*?text _\("(.*?)"\)', src, re.S).group(1)
     parts = {k: re.search(k + r' = _\("""(.*?)"""\)', src, re.S).group(1) for k in ("actor_credits", "char_credits", "artist_credits")}
     actors = [f"{a}\t{c}" for a, c in zip(strip(parts["actor_credits"]).split("\n"), strip(parts["char_credits"]).split("\n"))]
     actors += strip(parts["actor_credits"]).split("\n")[len(actors):]
-    with open(OUT / "about.txt", "w") as f:
+    with open(OUT / "about.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write("#ABOUT\n" + strip(about).strip() + "\n#ACTORS\n" + "\n".join(actors) + "\n#ARTISTS\n" + strip(parts["artist_credits"]) + "\n")
 
 
@@ -260,7 +279,7 @@ def conv_newmessage():
 def conv_c9t():
     """Pre-decoded textures for the PSP: PNG decoding was 95% of scene-load time there. Each image also gets a .c9t:
     'C9T1', width, height, format (0 = BGR565 for opaque images, 1 = RGBA8888), all u32 little-endian, then the
-    pixels as one LZ4 frame (lz4 -9; decompresses far faster than PNG's zlib + filters)."""
+    pixels as one LZ4 frame (lz4 -12; decompresses far faster than PNG's zlib + filters)."""
     import numpy as np, struct
     for png in list((OUT / "images").rglob("*.png")) + list((OUT / "gui").rglob("*.png")):
         dst = png.with_suffix(".c9t")
@@ -280,7 +299,7 @@ def conv_c9t():
         else:
             raw = a.tobytes(); fmt = 1
         import lz4.frame
-        z = lz4.frame.compress(raw, compression_level=9)
+        z = lz4.frame.compress(raw, compression_level=12)  # LZ4HC max: smaller files, same decode speed
         dst.write_bytes(struct.pack("<4sIII", b"C9T1", w, h, fmt) + z)
 
 
@@ -389,7 +408,7 @@ def main(labels=None):
     labels = labels or sys.argv[1:] or [p.stem for p in TL.glob("*.tl")]
     imgs, vos, ambs = set(), set(), set()
     for label in labels:
-        for line in (TL / f"{label}.tl").read_text().splitlines():
+        for line in (TL / f"{label}.tl").read_text(encoding="utf-8").splitlines():
             f = line.split(" ")
             if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:")):
                 imgs.add(f[2].replace("%20", " "))
@@ -420,7 +439,7 @@ def main(labels=None):
     for rel, name in GUI_ITEMS:
         conv_gui(rel, name, manifest)
     conv_buttons(manifest)
-    (OUT / "gui" / "gui.txt").write_text("\n".join(manifest) + "\n")
+    (OUT / "gui" / "gui.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8", newline="\n")
     for n in SFX + ["menu_piano"]:
         conv_audio(f"audio/{n}.mp3")
     tick(10, "Menus and buttons")

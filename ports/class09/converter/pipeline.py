@@ -19,6 +19,7 @@ TOOLS = HERE / "tools" if (HERE / "tools").exists() else HERE.parent / "tools"
 PAYLOAD = HERE / "payload"
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE / "third_party" / "unrpyc"))
+from pack import is_packed, write_pack  # noqa: E402  (tools/ is on the path now)
 
 GAME_ID = "CLASSOF09"
 # files a usable copy must have (relative to its game/ folder)
@@ -40,8 +41,15 @@ def find_game(path):
     p = Path(path).expanduser()
     if not p.exists():
         raise ConvertError(f"The folder {p} doesn't exist.")
-    cands = [p, p / "game"] + [Path(r) for r, d, f in os.walk(p) if "script.rpyc" in f and Path(r).name == "game"]
-    for c in cands:
+    def walk():  # a few levels down only: picking a whole drive must not scan all of it
+        base = len(p.parts)
+        for r, d, f in os.walk(p):
+            if len(Path(r).parts) - base >= 6:
+                d[:] = []
+            if "script.rpyc" in f and Path(r).name == "game":
+                yield Path(r)
+    import itertools
+    for c in itertools.chain([p, p / "game"], walk()):
         if (c / "script.rpyc").is_file():
             missing = [r for r in REQUIRED if not (c / r).exists()]
             if missing:
@@ -138,11 +146,18 @@ def package(assets, media, dest, log):
             continue  # images ship as .c9t
         if src.suffix == ".m1v" and str(rel).replace("\\", "/") != "video/newmessage.m1v":
             continue
+        if is_packed(rel.as_posix()):
+            continue  # in data.pak
         t = dest / rel
         t.parent.mkdir(parents=True, exist_ok=True)
         if not t.exists() or t.stat().st_size != src.stat().st_size or t.stat().st_mtime < src.stat().st_mtime:
             shutil.copy2(src, t)
         keep += 1
+    n = write_pack(assets, dest / "data.pak")  # timelines + textures in one file: no 32 KB cluster slack per file
+    for f in list(dest.rglob("*")):  # loose copies from an older install would only waste space now
+        if f.is_file() and is_packed(f.relative_to(dest).as_posix()):
+            f.unlink()
+    log(f"Packed {n} timelines and textures into data.pak")
     write_pbp(dest / "EBOOT.PBP", PAYLOAD / "PARAM.SFO", media / "ICON0.PNG", media / "PIC1.PNG", PAYLOAD / "DATA.PSP")
     log(f"Wrote {keep} files and EBOOT.PBP")
 
@@ -151,16 +166,48 @@ def folder_size(p):
     return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
 
 
+INSTALL_BYTES = 260_000_000  # the converted game is ~230 MB
+
+
+def work_dir(out):
+    """Intermediate files (~300 MB): on this computer, never on the memory stick (slow, and they could fill it).
+    A .c09-work left in the output folder by an older version is still used, so a stopped run picks up there."""
+    old = out / ".c09-work"
+    if old.is_dir():
+        return old
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "Class09Converter" / "work"
+
+
+def check_space(out, dest):
+    """Fail before the long conversion, not after it, when the destination is too full."""
+    p = out
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    have = shutil.disk_usage(p).free + (folder_size(dest) if dest.is_dir() else 0)  # an older install is replaced
+    if have < INSTALL_BYTES:
+        raise ConvertError(f"There isn't enough free space in {out}: about {INSTALL_BYTES // 1_000_000} MB is needed, "
+                           f"{have // 1_000_000} MB is available.")
+
+
 # ---------------------------------------------------------------- the whole run
 def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=False):
     """Convert. progress(fraction 0..1, message); cancel() -> True to stop between items."""
     t0 = time.time()
     game = find_game(game_dir)
     out = Path(out_dir).expanduser()
-    if str(out.resolve()).startswith(str(game.parent.resolve())):
+    install = game.parent.resolve()
+    if out.resolve() == install or install in out.resolve().parents:
         raise ConvertError("Please choose an output folder outside the game's install folder.")
+    dest = out / "PSP" / "GAME" / GAME_ID
+    check_space(out, dest)
     ffmpeg, ffprobe = find_ffmpeg()
-    work = out / ".c09-work"
+    work = work_dir(out)
     work.mkdir(parents=True, exist_ok=True)
     log(f"Game: {game}")
     log(f"Output: {out}")
@@ -189,7 +236,6 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
     prog(0.96, "Making the XMB icon")
     make_icons(game, work / "media")
     prog(0.97, "Writing the PSP folder")
-    dest = out / "PSP" / "GAME" / GAME_ID
     package(work / "assets", work / "media", dest, log)
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)

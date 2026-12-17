@@ -22,6 +22,14 @@ Command line: `Class09Converter --game "<install folder>" --out "<memory stick o
 ✕ select / skip · ○ back · START pause menu · L backlog · hold R skip lines you've already seen ·
 △ on the title screen resumes your last autosave.
 
+The pause menu can save and load. Saving over a used slot asks first. In Options, **Seen Choices** dims
+options that lead to scenes you've already played (set it to Off for the original look). The screen stays on
+while a scene plays, like UMD video, and dims as usual on menus and choices.
+
+Progress is autosaved when you pause, every 30 seconds, at each new scene, before the PSP sleeps and when you
+quit with HOME. Starting a new game asks first if there is a game to resume. Saves are also copied to the PSP's
+own Saved Data Utility, and a damaged save file is restored from that copy at the next start.
+
 ## What's here
 
 | Path | What |

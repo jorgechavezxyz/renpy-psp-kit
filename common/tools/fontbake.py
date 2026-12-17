@@ -40,7 +40,7 @@ def bake(ttf: Path, px: int, out_stem: Path, atlas_w: int = 256):
             d.text((gx - l, gy - t), ch, font=font, fill=255)
     img.putalpha(mask)
     img.convert("RGBA").save(out_stem.with_suffix(".png"))
-    with open(out_stem.with_suffix(".fnt"), "w") as f:
+    with open(out_stem.with_suffix(".fnt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(f"FONT {line_h} {ascent}\n")
         for ch, gx, gy, w, h, l, t, adv in glyphs:
             f.write(f"{ord(ch)} {gx} {gy} {w} {h} {l} {t} {adv}\n")

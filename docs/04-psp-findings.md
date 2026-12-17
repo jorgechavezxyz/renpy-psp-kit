@@ -29,6 +29,10 @@ What we learned porting Class of '09, most costly first. Numbers come from PPSSP
   typical loads ~10 ms (scene 3: 119 → 9 ms).
 - Trigger the preloader on the jump target in a scene's last 10 s, and on all choice targets as soon as a menu opens.
   Cap it (3 MB) and **drop** results that finish after the scene changed.
+- **Pack small files into one.** Memory sticks allocate in 32 KB clusters, so ~500 timelines and textures (16.6 MB
+  of data) took 25.8 MB of card. One `data.pak` (bytes unchanged, sorted index, `bsearch`) takes 16.6 MB and needs
+  one open instead of one per image. Keep one handle behind a mutex (the preloader reads too), close it before sleep,
+  reopen on the next read. Leave MP3s and videos loose: their slack is small next to their size.
 
 ## Memory
 - `PSP_HEAP_SIZE_KB(-1024)` gives the heap all RAM but 1 MB, so **`sceKernelMaxFreeMemSize()` is always small**.
@@ -68,6 +72,33 @@ What we learned porting Class of '09, most costly first. Numbers come from PPSSP
 - Write via `slot.tmp` then rename. On startup, recover a leftover `.tmp`. Mark a slot unusable if it fails to
   load, rather than overwriting the autosave with a broken state.
 - Autosave at safe points only (start of a line, not inside an ending, not while a video holds the decoder).
+- The XMB's Saved Data Utility only lists saves made through `sceUtilitySavedata`. Keep fast local files as the
+  working copy and copy them to one system entry in the background (AUTOSAVE mode draws nothing, so the main loop
+  just calls `sceUtilitySavedataUpdate` each frame). At startup take each file from whichever copy is newer.
+- With the full 1536-byte param struct (`_PSP_FW_VERSION >= 200`), set `secureVersion = 1` when there is no key:
+  0, 2 and 3 need a key, and the save fails with `0x80110388` (SAVE_PARAM). Found in PPSSPP. Don't retry a failed
+  copy every frame: back off and wait for the next real save.
+- Build the system save data copy from memory, not by reopening the save files: reading 8 small files back (two
+  failed opens per missing slot) stalled the main loop ~140 ms on every copy, i.e. after every autosave.
+- Crash-safe save writes on the PSP need two `sceIoSync` calls: one after writing `<file>.tmp` (before removing the
+  old file) and one after the rename. With only the second, a power cut between remove and rename can leave a
+  half-written .tmp that recovery then promotes. Also treat an empty file as missing on load, and check a file is
+  complete (its last line is there) before letting its timestamp beat the system save data copy.
+- Autosave "where you left off" before sleep (first thing in the sleep handler) and at exit: HOME > Quit and a
+  battery that runs out during sleep otherwise lose everything since the last periodic autosave.
+- PSP-1000 (32 MB): `MEMSIZE` in PARAM.SFO is ignored there, so the heap is ~19 MB instead of ~47 MB. Measured in
+  PPSSPP's PSP-1000 mode: every scene loads with heap use peaking at ~8.7 MB (in-scene video included). Keep
+  `PSP_HEAP_SIZE_KB(-1024)`: the 1 MB left outside the heap (system modules, thread stacks, the save utility) is the
+  same on every model.
+- PPSSPP runs a game far slower when its window is not focused (Windows throttling), and a test screenshot written by
+  the game itself stalls a frame ~1.6 s: neither is the game's fault when reading perf logs.
+- Sync the device the game runs from (`getcwd()`): a PSP Go's internal storage is `ef0:`, not `ms0:`.
+
+## Converter on Windows
+- Python writes text with CRLF and in the system code page on Windows. The PSP's C library does no text-mode
+  translation, so a stray `\r` broke menu lookups (every first choice went back to the title screen). Write
+  every runtime file with `encoding="utf-8", newline="\n"`, use `as_posix()` for paths, and strip `\r\n` when
+  reading.
 
 ## Ren'Py specifics
 - `unrpyc.decompile_rpyc()` writes its output **next to its input**: always copy the `.rpyc` to a work folder first.

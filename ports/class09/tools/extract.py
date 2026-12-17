@@ -75,10 +75,13 @@ def parse_transforms(lines):
 
 def image_table(lines):
     """Ren'Py image name -> asset spec. Auto-images: images/<name>.<ext> becomes 'name'."""
-    imgs = {}
-    for p in (GAME / "images").rglob("*"):
+    import hashlib
+    imgs, first = {}, {}
+    for p in sorted((GAME / "images").rglob("*")):  # sorted: the same file wins on every OS
         if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-            imgs[p.stem.lower()] = {"file": str(p.relative_to(GAME)), "flip": False}
+            rel = p.relative_to(GAME).as_posix()
+            rel = first.setdefault(hashlib.md5(p.read_bytes()).hexdigest(), rel)  # identical bytes: reuse the first
+            imgs[p.stem.lower()] = {"file": rel, "flip": False}
     for line in lines:
         m = re.match(r'^image (.+?) = im\.Flip\("([^"]+)"', line)
         if m:
@@ -299,11 +302,20 @@ def parse_with_pause(rest):
     return float(m.group(1)) if m else 0.0
 
 
+def warn_transition(sc, withc):
+    """Transitions other than Pause (fade, dissolve, Fade(...), ...) are not rendered: say so instead of dropping them."""
+    w = withc.strip()
+    if w.startswith("with "):
+        w = w[5:].strip()
+    if w and w != "None" and not w.startswith("Pause"):
+        warn(f"{sc.label}: transition '{w}' at t={sc.t:.2f} not rendered (hard cut)")
+
+
 def convert():
-    lines = SCRIPT.read_text().split("\n")
+    lines = SCRIPT.read_text(encoding="utf-8").split("\n")
     transforms = parse_transforms(lines)
     imgs = image_table(lines)
-    chars = {m.group(1): m.group(2) for m in re.finditer(r'define (\w+) = Character\("([^"]*)"', SCRIPT.read_text())}
+    chars = {m.group(1): m.group(2) for m in re.finditer(r'define (\w+) = Character\("([^"]*)"', SCRIPT.read_text(encoding="utf-8"))}
 
     # locate flow region: from `label start` on; ignore init/defs
     scenes, menus, order = {}, {}, []
@@ -359,12 +371,15 @@ def convert():
                     do_show(sc, name, layer, atl, transforms, imgs, sc.t)
                     if name in imgs and "movie" in imgs[name]:
                         sc.events.append((sc.t, "movie", imgs[name]["movie"]))
+                warn_transition(sc, withc)
                 sc.t += parse_with_pause(withc)
             i = j
             continue
         if head == "hide":
-            m = re.match(r"hide\s+(.*?)(?:\s+onlayer\s+(\w+))?(?:\s+with .*)?$", s)
+            m = re.match(r"hide\s+(.*?)(?:\s+onlayer\s+(\w+))?(?:\s+(with .*))?$", s)
             name, layer = m.group(1).strip(), m.group(2) or "master"
+            warn_transition(sc, m.group(3) or "")
+            sc.t += parse_with_pause(m.group(3) or "")
             if name.startswith("screen "):
                 sc.events.append((sc.t, "hide_screen", name.split()[1]))
             else:
@@ -460,7 +475,13 @@ def convert():
             continue
         if head in ("if", "window", "pause", "with"):
             if head == "pause":
-                sc.t += float(toks[1])
+                if len(toks) > 1:
+                    sc.t += float(toks[1])
+                else:
+                    warn(f"{sc.label}: bare 'pause' (waits for a click in Ren'Py) at t={sc.t:.2f}, ignored")
+            elif head == "with":
+                warn_transition(sc, s)
+                sc.t += parse_with_pause(s)
             i += 1
             continue
         warn(f"{sc.label}: unhandled statement {s[:60]}")
@@ -513,7 +534,7 @@ def write_tl(sc, imgs, path):
         out.append(f"EVT {fmt(t)} {kind} {arg}")
     kind, tgt = sc.next or ("return", None)
     out.append(f"NEXT {kind} {tgt or '-'}")
-    path.write_text("\n".join(out) + "\n")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 
 
 def main(quiet=False):
@@ -559,13 +580,13 @@ def main(quiet=False):
         "characters": chars,
         "images_used": {n: imgs.get(n) for n in used_imgs},
     }
-    (OUT / "story.json").write_text(json.dumps(story, indent=1))
+    (OUT / "story.json").write_text(json.dumps(story, indent=1), encoding="utf-8", newline="\n")
     # runtime-friendly menu file: MENU <id> / OPT <target> | <text>
     ml = []
     for mid, m in menus.items():
         ml.append(f"MENU {mid}")
         ml += [f"OPT {o['target']} | {o['text'].replace(chr(10), chr(92) + 'n')}" for o in m["options"]]
-    (OUT / "tl" / "menus.txt").write_text("\n".join(ml) + "\n")
+    (OUT / "tl" / "menus.txt").write_text("\n".join(ml) + "\n", encoding="utf-8", newline="\n")
     dedup = sorted(set(problems))
     rep = [
         f"labels: {len(order)}  menus: {len(menus)}  endings: {len(endings)}  subtitles: {sum(len(s.subs) for s in scenes.values())}",
@@ -573,7 +594,7 @@ def main(quiet=False):
         f"reachable from start: {len(reach)}  unreachable: {unreachable}",
         f"problems ({len(dedup)}):",
     ] + ["  " + p for p in dedup]
-    (OUT / "report.txt").write_text("\n".join(rep) + "\n")
+    (OUT / "report.txt").write_text("\n".join(rep) + "\n", encoding="utf-8", newline="\n")
     if not quiet:
         print("\n".join(rep[:4]))
         for p in dedup[:40]:

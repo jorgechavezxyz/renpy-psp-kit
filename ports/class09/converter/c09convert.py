@@ -15,7 +15,7 @@ from pathlib import Path
 import pipeline
 
 APP = "Class of '09 PSP Converter"
-VERSION = "1.0"
+VERSION = "1.2"
 
 
 # ---------------------------------------------------------------- guesses for the two folders
@@ -70,7 +70,8 @@ def cli(args):
     except pipeline.ConvertError as e:
         print(f"\n{e}")
         return 1
-    print(f"\nCopy the PSP folder in {args.out} to the root of your memory stick." if "Volumes" not in str(dest) else "")
+    on_stick = any(str(dest).startswith(s) for s in find_memory_sticks())
+    print("\nInstalled on your memory stick." if on_stick else f"\nCopy the PSP folder in {args.out} to the root of your memory stick.")
     return 0
 
 
