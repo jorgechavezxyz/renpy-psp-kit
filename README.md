@@ -40,6 +40,7 @@ macOS. The full source (v1.4) is in [`ports/class09/`](ports/class09/).
 6. [Testing](docs/06-testing.md): desktop build, PPSSPP automation, reference frames, real hardware.
 7. [Distribution](docs/07-distribution.md): legal approach, converter app, licenses, CI builds.
 8. [Candidate games](docs/08-candidates.md): how to judge the next game; notes on likely candidates.
+9. [Related projects](docs/09-related-projects.md): Ren'Py on other handhelds, PSP references, and what may be reused.
 
 ## Quick start: is game X portable?
 
