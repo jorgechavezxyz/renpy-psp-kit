@@ -36,12 +36,33 @@ Sony's layout:
 - Don't call `sceMpegAvcDecodeMode`. Use the default ABGR8888 output and force alpha opaque on copy.
 - One hardware stream at a time. A second simultaneous video (Class of '09's "new message" animation) falls back
   to software MPEG-1 (`.m1v` + pl_mpeg).
-- Loops: `sceMpegFlushAllStream` + rewind (1.4 ms).
+- Loops: `sceMpegFlushAllStream` + rewind (1.4 ms). See [looping videos](#looping-videos) for the clock.
 - **Sleep:** free the decoder and file on suspend (`avc_suspend`), keep the GOP index, and after wake `avc_resume`
   rebuilds and restarts at the GOP holding the current frame (~0.5 s catch-up).
 - **Exit:** `avc_global_finish()` (sceMpegFinish + unload modules) before exiting, or the PSP powers off.
+
+## Looping videos
+H.264 frames depend on each other, so a video that is late can't skip: it decodes every missed frame and shows the last
+one. That turns a clock mistake into a freeze.
+
+The Re-Up's title screen plays a 30-second loop. When it looped, the player moved the video's start time (`t_start`)
+forward, but the title screen kept passing the time since the menu opened. From the second loop on, the video believed it
+was 30 s behind and decoded ~900 frames **per displayed frame**. In PPSSPP the title went from 60 fps to 0.3 fps (3.4 s per
+frame) right after the first loop, and a user's real PSP crashed there. The likely chain: the main loop was too slow to
+park the decoder within the power callback's 3 s, so the console slept with it set up. We didn't confirm that on hardware.
+
+Rules that came out of it:
+- **One clock.** Whoever calls `video_update` passes `now - opened_at - video.t_start`, so moving `t_start` really moves it.
+- **A looping background that is more than 2 s behind jumps** instead of catching up. Nobody misses a background's frames.
+- **At most ~100 ms of decoding per displayed frame.** A late cutscene catches up over several frames.
+- **Stop decoding as soon as sleep is requested.**
+- **Test past the loop point.** The bug can't show before the first loop ends. With the fix the title held 60 fps over three
+  loops, in PPSSPP.
 
 ## Sizes
 480x272 H.264 at CRF 20 / ≤2.5 Mbps: Class of '09's 18 cutscenes take 88 MB. The whole install is ~233 MB: video 88, audio 116 (3.1 h of voice and
 ambience), images 15 (as `.c9t`), GUI 1, fonts 0.15, EBOOT 2.2. Burned-in subtitles stay
 readable.
+
+The Re-Up is 265 MB: audio 203 (4.9 h), video 33, `data.pak` 25.5 (timelines and textures), EBOOT 3.9. Audio hours decide
+the size of a voiced game, not video.

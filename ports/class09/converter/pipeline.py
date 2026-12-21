@@ -1,10 +1,11 @@
-"""Class of '09 PSP converter: turns the user's own copy of the game into a ready memory-stick folder.
+"""Class of '09 PSP converter: turns the user's own copy of a game into a ready memory-stick folder.
+Handles Class of '09 and Class of '09: The Re-Up (converter/profiles.py says which is which).
 
 Nothing from the game ships with the converter. Every converted file is made here, on the user's machine, from
 their installed copy; the converter itself contains only our player program (payload/DATA.PSP), its PARAM.SFO,
 the conversion tools and the MIT-licensed unrpyc decompiler. The game folder is only ever read.
 
-    run(game_dir, out_dir, log=print, progress=None, cancel=None) -> path of PSP/GAME/CLASSOF09
+    run(game_dir, out_dir, log=print, progress=None, cancel=None) -> path of PSP/GAME/<game id>
 """
 import os
 import shutil
@@ -20,11 +21,8 @@ PAYLOAD = HERE / "payload"
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE / "third_party" / "unrpyc"))
 from pack import is_packed, write_pack  # noqa: E402  (tools/ is on the path now)
-
-GAME_ID = "CLASSOF09"
-# files a usable copy must have (relative to its game/ folder)
-REQUIRED = ["script.rpyc", "screens.rpyc", "images", "audio", "gui/main_menu.png", "gui/ClassOf09logo.png", "opening.webm",
-            "handwriting2.ttf", "FUTURA.TTF"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import profiles  # noqa: E402
 
 
 class Cancelled(Exception):
@@ -37,7 +35,8 @@ class ConvertError(Exception):
 
 # ---------------------------------------------------------------- finding things
 def find_game(path):
-    """The game/ folder inside whatever the user picked: the install folder, game/ itself, or a macOS .app."""
+    """The game/ folder inside whatever the user picked: the install folder, game/ itself, or a macOS .app.
+    Any supported game; game_profile() then says which one it is."""
     p = Path(path).expanduser()
     if not p.exists():
         raise ConvertError(f"The folder {p} doesn't exist.")
@@ -51,13 +50,22 @@ def find_game(path):
     import itertools
     for c in itertools.chain([p, p / "game"], walk()):
         if (c / "script.rpyc").is_file():
-            missing = [r for r in REQUIRED if not (c / r).exists()]
+            prof = game_profile(c)
+            missing = [r for r in prof["required"] if not (c / r).exists()]
             if missing:
-                raise ConvertError("This looks like Class of '09, but some files are missing:\n  " + "\n  ".join(missing)
+                raise ConvertError(f"This looks like {prof['short']}, but some files are missing:\n  " + "\n  ".join(missing)
                                    + "\nTry verifying or reinstalling the game.")
             return c
-    raise ConvertError(f"Couldn't find Class of '09 in {p}.\nPick the folder the game is installed in "
-                       "(the one containing the 'game' folder).")
+    raise ConvertError(f"Couldn't find Class of '09 or Class of '09: The Re-Up in {p}.\nPick the folder the game is "
+                       "installed in (the one containing the 'game' folder).")
+
+
+def game_profile(game):
+    """Which supported game a game/ folder holds (from its compiled script; see profiles.py)."""
+    try:
+        return profiles.detect(game)
+    except Exception as e:
+        raise ConvertError(f"Couldn't read {Path(game) / 'script.rpyc'} ({e}). Is this the original, unmodified game?")
 
 
 def find_ffmpeg():
@@ -100,20 +108,27 @@ def decompile(game, work, log, name="script"):
     return out
 
 
-def make_icons(game, media):
+def make_icons(game, media, prof):
     """XMB icon (144x80) and background (480x272) from the title screen art and logo."""
     from PIL import Image, ImageEnhance, ImageFilter
     media.mkdir(parents=True, exist_ok=True)
-    bg = Image.open(game / "gui" / "main_menu.png").convert("RGB")
-    logo = Image.open(game / "gui" / "ClassOf09logo.png").convert("RGBA")
+    src = Image.open(game / prof["xmb_bg"])
+    if "A" in src.getbands():  # the Re-Up's menu_bg.png: opaque, but stored with alpha
+        bg = Image.new("RGB", src.size)
+        bg.paste(src.convert("RGB"), mask=src.getchannel("A"))
+    else:
+        bg = src.convert("RGB")
     # background: whole title art, a touch darker so XMB text stays readable
     pic = bg.resize((480, 272), Image.LANCZOS)
     ImageEnhance.Brightness(pic).enhance(0.85).save(media / "PIC1.PNG", optimize=True)
     # icon: the art's right part with the logo big on it
-    icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
-    lg = logo.copy()
-    lg.thumbnail((118, 70), Image.LANCZOS)
-    icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
+    if prof["icon_crop"]:
+        icon = bg.crop(prof["icon_crop"]).resize((144, 80), Image.LANCZOS)
+    else:
+        icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
+        lg = Image.open(game / prof["logo"]).convert("RGBA")
+        lg.thumbnail((118, 70), Image.LANCZOS)
+        icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
     icon.filter(ImageFilter.UnsharpMask(1.0, 60, 1)).save(media / "ICON0.PNG", optimize=True)
 
 
@@ -131,8 +146,8 @@ def write_pbp(out, sfo, icon0, pic1, data_psp):
             f.write(p)
 
 
-def package(assets, media, dest, log):
-    """Copy the runtime files into PSP/GAME/CLASSOF09 (same selection as tools/package.sh); saves are kept."""
+def package(assets, media, dest, log, prof):
+    """Copy the runtime files into PSP/GAME/<game id> (same selection as tools/package.sh); saves are kept."""
     dest.mkdir(parents=True, exist_ok=True)
     keep = 0
     for src in assets.rglob("*"):
@@ -140,7 +155,7 @@ def package(assets, media, dest, log):
             continue
         rel = src.relative_to(assets)
         name, top = rel.name, rel.parts[0]
-        if name.startswith("_") or top in ("saves",) or name in ("persist.txt", "hwvideo.txt") or name.endswith(".log"):
+        if name.startswith("_") or top in ("saves",) or name in ("persist.txt", "hwvideo.txt", "game.txt") or name.endswith(".log"):
             continue
         if src.suffix == ".png" and top != "fonts":
             continue  # images ship as .c9t
@@ -158,7 +173,9 @@ def package(assets, media, dest, log):
         if f.is_file() and is_packed(f.relative_to(dest).as_posix()):
             f.unlink()
     log(f"Packed {n} timelines and textures into data.pak")
-    write_pbp(dest / "EBOOT.PBP", PAYLOAD / "PARAM.SFO", media / "ICON0.PNG", media / "PIC1.PNG", PAYLOAD / "DATA.PSP")
+    profiles.write_game_txt(dest / "game.txt", prof)  # the player's identity: save data name, title, menu layout
+    profiles.write_sfo(media / "PARAM.SFO", prof["title"], prof["disc_id"])
+    write_pbp(dest / "EBOOT.PBP", media / "PARAM.SFO", media / "ICON0.PNG", media / "PIC1.PNG", PAYLOAD / "DATA.PSP")
     log(f"Wrote {keep} files and EBOOT.PBP")
 
 
@@ -166,14 +183,12 @@ def folder_size(p):
     return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
 
 
-INSTALL_BYTES = 260_000_000  # the converted game is ~230 MB
-
-
-def work_dir(out):
-    """Intermediate files (~300 MB): on this computer, never on the memory stick (slow, and they could fill it).
-    A .c09-work left in the output folder by an older version is still used, so a stopped run picks up there."""
+def work_dir(out, prof):
+    """Intermediate files (~300 MB per game): on this computer, never on the memory stick (slow, and they could fill
+    it); one folder per game. A .c09-work left in the output folder by converter 1.0 (first game only) is still used,
+    so a stopped run picks up there."""
     old = out / ".c09-work"
-    if old.is_dir():
+    if prof["key"] == "c09" and old.is_dir():
         return old
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
@@ -181,17 +196,17 @@ def work_dir(out):
         base = Path.home() / "Library" / "Caches"
     else:
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "Class09Converter" / "work"
+    return base / "Class09Converter" / "work" / prof["id"]
 
 
-def check_space(out, dest):
+def check_space(out, dest, need):
     """Fail before the long conversion, not after it, when the destination is too full."""
     p = out
     while not p.exists() and p != p.parent:
         p = p.parent
     have = shutil.disk_usage(p).free + (folder_size(dest) if dest.is_dir() else 0)  # an older install is replaced
-    if have < INSTALL_BYTES:
-        raise ConvertError(f"There isn't enough free space in {out}: about {INSTALL_BYTES // 1_000_000} MB is needed, "
+    if have < need:
+        raise ConvertError(f"There isn't enough free space in {out}: about {need // 1_000_000} MB is needed, "
                            f"{have // 1_000_000} MB is available.")
 
 
@@ -200,16 +215,17 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
     """Convert. progress(fraction 0..1, message); cancel() -> True to stop between items."""
     t0 = time.time()
     game = find_game(game_dir)
+    prof = game_profile(game)
     out = Path(out_dir).expanduser()
     install = game.parent.resolve()
     if out.resolve() == install or install in out.resolve().parents:
         raise ConvertError("Please choose an output folder outside the game's install folder.")
-    dest = out / "PSP" / "GAME" / GAME_ID
-    check_space(out, dest)
+    dest = out / "PSP" / "GAME" / prof["id"]
+    check_space(out, dest, prof["install"])
     ffmpeg, ffprobe = find_ffmpeg()
-    work = work_dir(out)
+    work = work_dir(out, prof)
     work.mkdir(parents=True, exist_ok=True)
-    log(f"Game: {game}")
+    log(f"Game: {prof['short']} ({game})")
     log(f"Output: {out}")
 
     def prog(frac, msg):
@@ -230,13 +246,13 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
 
     import assets
     assets.configure(game, work / "assets", work / "story" / "tl", ffmpeg, ffprobe,
-                     progress=lambda d, t, m: prog(0.05 + 0.90 * d / t, m), screens=screens)
+                     progress=lambda d, t, m: prog(0.05 + 0.90 * d / t, m), screens=screens, profile=prof["key"])
     assets.main([p.stem for p in (work / "story" / "tl").glob("*.tl")])
 
     prog(0.96, "Making the XMB icon")
-    make_icons(game, work / "media")
+    make_icons(game, work / "media", prof)
     prog(0.97, "Writing the PSP folder")
-    package(work / "assets", work / "media", dest, log)
+    package(work / "assets", work / "media", dest, log, prof)
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     mb = folder_size(dest) / 1e6

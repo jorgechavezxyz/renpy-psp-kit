@@ -38,9 +38,13 @@ def _run(*a, **k):
 PROGRESS = None  # converter app: callable(done, total, message)
 
 
-def configure(game, out, tl, ffmpeg="ffmpeg", ffprobe="ffprobe", progress=None, screens=None):
+PROFILE = "c09"  # converter/profiles.py key: which game's menus and extras to convert
+
+
+def configure(game, out, tl, ffmpeg="ffmpeg", ffprobe="ffprobe", progress=None, screens=None, profile="c09"):
     """Point the converter at a game folder, timelines and an output folder (converter app)."""
-    global GAME, OUT, TL, FFMPEG, FFPROBE, PROGRESS, SCREENS
+    global GAME, OUT, TL, FFMPEG, FFPROBE, PROGRESS, SCREENS, PROFILE
+    PROFILE = profile
     if screens:
         SCREENS = Path(screens)
     GAME, OUT, TL = Path(game), Path(out), Path(tl)
@@ -65,6 +69,7 @@ def find_src(rel: str) -> Path:
 
 
 CROPS = {}  # out-relative path -> (x, y, full_w, full_h) at 480x270 scale
+HALF_RES = ("smokeloop/",)  # the Re-Up's smoke flipbook frames: soft, screen-wide and 40 of them, kept at half size
 
 
 def conv_image(rel):
@@ -81,6 +86,8 @@ def conv_image(rel):
     box = im.getchannel("A").getbbox() or (0, 0, 1, 1)
     CROPS[key] = (box[0], box[1], box[2] - box[0], box[3] - box[1], im.width, im.height)
     im = im.crop(box)
+    if key.startswith(HALF_RES):  # the runtime stretches a texture to its crop box, so it may be smaller
+        im = im.resize((max(1, round(im.width / 2)), max(1, round(im.height / 2))), Image.LANCZOS)
     if im.width > 512 or im.height > 512:  # PSP texture limit; only 4K backgrounds shown at zoom ~0.5 hit this
         f = 512 / max(im.width, im.height)
         im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
@@ -99,7 +106,8 @@ def load_crops():
 def save_crops():
     f = OUT / "images" / "crop.txt"
     # path  visible-box x y w h  full w h   (all in 480x270-scale px; the texture itself may be smaller)
-    f.write_text("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if k.startswith("images/")))
+    # bytes: LF and UTF-8 on every OS (write_text would give CRLF in the ANSI code page on Windows)
+    f.write_bytes("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if not k.startswith("gui/")).encode("utf-8"))
 
 
 def _mp3_info(src):
@@ -147,17 +155,29 @@ def conv_gui(rel, name, manifest):
     """Full-screen overlays are cropped to their visible box; the manifest keeps the offset (480x270 screen px)."""
     dst = OUT / "gui" / f"{name}.png"
     im = Image.open(find_src(rel)).convert("RGBA")
+    if name == "logo" and PROFILE == "reup":
+        # the Re-Up's pause menu shows its 5500x3000 logo (wide transparent margins) at size (700, 395): stretched
+        # whole, so it is converted at that size and not cropped (the first game's 580x395 has no margins)
+        im = im.resize((round(700 * SCALE), round(395 * SCALE)), Image.LANCZOS)
     w, h = max(1, round(im.width * SCALE)), max(1, round(im.height * SCALE))
+    if name == "logo" and PROFILE == "reup":
+        w, h = im.width, im.height
     im = im.resize((w, h), Image.LANCZOS)
     box = im.getbbox() or (0, 0, 1, 1)
-    if rel.endswith("main_menu.png") or "game_menu" in rel:
+    if name == "logo" and PROFILE == "reup":
+        box = (0, 0, w, h)
+    if rel.endswith(("main_menu.png", "menu_bg.png")) or "game_menu" in rel or name == "hover_bar":
         box = (0, 0, w, h)
     im = im.crop(box)
     if name == "choice_window":
         im = widen_lcd(im)
+    shown = im.width, im.height  # the manifest keeps the size it is drawn at
+    if im.width > 512 or im.height > 512:  # PSP texture limit; the player stretches the texture to the manifest size
+        f = 512 / max(im.width, im.height)
+        im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
     dst.parent.mkdir(parents=True, exist_ok=True)
     im.save(dst, optimize=True)
-    manifest.append(f"{name} {box[0]} {box[1]} {im.width} {im.height}")
+    manifest.append(f"{name} {box[0]} {box[1]} {shown[0]} {shown[1]}")
 
 
 GUI_ITEMS = [
@@ -170,6 +190,41 @@ GUI_ITEMS = [
     ("gui/game_menu.png", "game_menu"), ("gui/about_feather.png", "about_feather"),
 ] + [(f"images/{b}{sfx}.png", f"{b.lower()}{sfx.lower()}") for b in ("NEWGAME", "CONTINUE", "OPTIONS", "ABOUT", "EXIT")
      for sfx in ("", "_selected")]
+
+def conv_laptop(manifest):
+    """The Re-Up's search_engine_screen: a 1336x751 frame centred on the 1920x1080 screen (padding 6) with the laptop
+    shell as background, the screen, a 104x20 search result at (556, 285) that lights up on hover, and an overlay.
+    Each layer is placed on a full-screen canvas and goes through conv_gui (cropped, with its offset)."""
+    import tempfile
+    fx, fy = (1920 - 1336) // 2, round((1080 - 751) / 2)
+    with tempfile.TemporaryDirectory() as td:
+        for rel, name, (x, y) in [("laptopsearch/laptopshell.png", "laptop_shell", (fx, fy)),
+                                  ("laptopsearch/laptopscreen.png", "laptop_screen", (fx + 6, fy + 6)),
+                                  ("laptopsearch/laptopsearchrollover.png", "laptop_hover", (fx + 6 + 556, fy + 6 + 285)),
+                                  ("laptopsearch/laptopscreenoverlay.png", "laptop_overlay", (fx + 6, fy + 6))]:
+            canvas = Image.new("RGBA", (1920, 1080))
+            src = Image.open(find_src(rel)).convert("RGBA")
+            canvas.alpha_composite(src, (x, y))
+            tmp = Path(td) / f"{name}.png"
+            canvas.save(tmp)
+            conv_gui(str(tmp), name, manifest)
+
+
+# The Re-Up's title screen (gui/menu 2): its background and buttons go under the first game's names, so every
+# screen that draws them works unchanged; the hover bar is new; the logo is painted on the background
+MM_BUTTONS = ("NEWGAME", "CONTINUE", "OPTIONS", "ABOUT", "EXIT")
+REUP_MENU = [("gui/menu 2/menu_bg.png", "main_menu"), ("gui/menu 2/hover_bar.png", "hover_bar")] + \
+    [(f"gui/menu 2/{b.lower()}2{sfx}.png", f"{b.lower()}{name}") for b in MM_BUTTONS for sfx, name in (("", ""), ("_ro", "_selected"))]
+REUP_MENU_VIDEO = "gui/menu 2/BG living.webm"  # main_menu_bg = Movie(play=..., start_image="gui/menu 2/menu_bg.png")
+
+
+def gui_items():
+    if PROFILE != "reup":
+        return GUI_ITEMS
+    menu = dict(REUP_MENU)
+    keep = [(r, n) for r, n in GUI_ITEMS if n not in {v for v in menu.values()}]
+    return keep + REUP_MENU
+
 
 SFX = ["MainMenuPress", "MainMenuRollover", "NewTextAlert", "PhoneSelect", "Phone_button", "Phone_close", "Phone_slide"]
 
@@ -251,12 +306,14 @@ def conv_newmessage():
             encode_pmf(["-i", str(out)], pmf, "null")
         return
     W, H = 480, 270
-    base = Image.open(GAME / "gui/main_menu.png").convert("RGBA").resize((W, H), Image.LANCZOS)
-    for b in ("NEWGAME", "CONTINUE", "OPTIONS", "ABOUT", "EXIT"):
-        im = Image.open(GAME / f"images/{b}.png").convert("RGBA").resize((W, H), Image.LANCZOS)
+    reup = PROFILE == "reup"
+    base = Image.open(GAME / ("gui/menu 2/menu_bg.png" if reup else "gui/main_menu.png")).convert("RGBA").resize((W, H), Image.LANCZOS)
+    for b in MM_BUTTONS:
+        im = Image.open(GAME / (f"gui/menu 2/{b.lower()}2.png" if reup else f"images/{b}.png")).convert("RGBA").resize((W, H), Image.LANCZOS)
         base.alpha_composite(im)
-    logo = Image.open(GAME / "gui/ClassOf09logo.png").convert("RGBA").resize((round(580 * 1.2 / 4), round(395 * 1.2 / 4)), Image.LANCZOS)
-    base.alpha_composite(logo, (round(W * 0.7 - logo.width / 2), round(H * 0.3 - logo.height / 2)))
+    if not reup:  # the Re-Up's logo is part of its background
+        logo = Image.open(GAME / "gui/ClassOf09logo.png").convert("RGBA").resize((round(580 * 1.2 / 4), round(395 * 1.2 / 4)), Image.LANCZOS)
+        base.alpha_composite(logo, (round(W * 0.7 - logo.width / 2), round(H * 0.3 - logo.height / 2)))
     ph = Image.open(GAME / "gui/ending_tracker/text_access.png").convert("RGBA").resize((56, 30), Image.LANCZOS)
     base.alpha_composite(ph, (round((W - 56) * 0.925), round((H - 30) * 0.9)))
     frames = sorted((GAME / "NewMessageSequence").glob("*.png"))
@@ -281,7 +338,8 @@ def conv_c9t():
     'C9T1', width, height, format (0 = BGR565 for opaque images, 1 = RGBA8888), all u32 little-endian, then the
     pixels as one LZ4 frame (lz4 -12; decompresses far faster than PNG's zlib + filters)."""
     import numpy as np, struct
-    for png in list((OUT / "images").rglob("*.png")) + list((OUT / "gui").rglob("*.png")):
+    dirs = ["images", "gui"] + sorted({k.split("/")[0] for k in CROPS} - {"images", "gui"})  # + flipbook frame folders
+    for png in [p for d in dirs for p in (OUT / d).rglob("*.png")]:
         dst = png.with_suffix(".c9t")
         if dst.exists() and dst.stat().st_mtime >= max(png.stat().st_mtime, _SELF_MTIME):
             continue
@@ -410,7 +468,7 @@ def main(labels=None):
     for label in labels:
         for line in (TL / f"{label}.tl").read_text(encoding="utf-8").splitlines():
             f = line.split(" ")
-            if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:")):
+            if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:", "MOVIE1:")):
                 imgs.add(f[2].replace("%20", " "))
             elif f[0] == "SCENE" and f[2] != "-":
                 vos.add(f[2])
@@ -436,13 +494,17 @@ def main(labels=None):
     for r in ["gui/textbox.png", "gui/namebox.png", "gui/choice_window.png"]:
         conv_image(r)
     manifest = []
-    for rel, name in GUI_ITEMS:
+    for rel, name in gui_items():
         conv_gui(rel, name, manifest)
     conv_buttons(manifest)
-    (OUT / "gui" / "gui.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8", newline="\n")
+    if PROFILE == "reup":
+        conv_laptop(manifest)
+    (OUT / "gui" / "gui.txt").write_bytes(("\n".join(manifest) + "\n").encode("utf-8"))
     for n in SFX + ["menu_piano"]:
         conv_audio(f"audio/{n}.mp3")
     tick(10, "Menus and buttons")
+    if PROFILE == "reup" and (GAME / REUP_MENU_VIDEO).exists():
+        videos.append(GAME / REUP_MENU_VIDEO)  # -> video/bg_living.pmf, the title screen's moving background
     for v in videos:
         if PROGRESS:
             PROGRESS(done[0], total, f"Cutscene {v.stem} (this takes a while)")
@@ -465,6 +527,12 @@ def main(labels=None):
     bake(GAME / "FUTURA.TTF", 11, fonts / "ui_small")
     bake(GAME / "texting2007.ttf", 12, fonts / "texting")
     bake(GAME / "joystix monospace.ttf", 12, fonts / "joystix")
+    if PROFILE == "reup":
+        # the Re-Up's `csbox` captions: HELVETICA_LT_NARROW 42 px at 1080p (10.5 here), a little larger for the small
+        # screen, one size per Text Size option
+        bake(GAME / "HELVETICA_LT_NARROW.TTF", 12, fonts / "cs")
+        bake(GAME / "HELVETICA_LT_NARROW.TTF", 13, fonts / "cs_1")
+        bake(GAME / "HELVETICA_LT_NARROW.TTF", 14, fonts / "cs_2")
     import shutil
     (OUT / "tl").mkdir(parents=True, exist_ok=True)
     for label in labels:

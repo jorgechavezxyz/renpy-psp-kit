@@ -68,6 +68,10 @@ PSP_HEAP_SIZE_KB(-1024); /* all free RAM minus 1 MB for the system */
 #define TEX_BUDGET (2 * 1024 * 1024) /* cached scene textures kept beyond the current scene's own */
 
 static char g_assets[512];
+/* which game this is: game.txt next to the EBOOT (converter/profiles.py write_game_txt). The defaults are the first
+ * game's, so an install made by converter 1.x (no game.txt) behaves exactly as before. */
+static char g_profile[16] = "c09", g_game_id[16] = "CLASSOF09", g_title[64] = "Class of '09";
+static int reup; /* profile "reup": Class of '09: The Re-Up */
 static FILE *g_log;
 #ifdef __PSP__
 /* device the game runs from: "ms0:" on a memory stick, "ef0:" on a PSP Go's internal storage. Syncing "ms0:"
@@ -80,7 +84,13 @@ static void dev_init(void) {
 }
 #endif
 
+/* the audio thread (a music file that fails to reopen) and the preload thread log too: on the PSP every line closes
+ * and reopens the file, so two threads at once, or a line while sleep has the log closed, would use a freed FILE */
+static SDL_mutex *log_mx; /* created in main before any other thread starts */
+static void log_lock(void) { if (log_mx) SDL_LockMutex(log_mx); }
+static void log_unlock(void) { if (log_mx) SDL_UnlockMutex(log_mx); }
 static void logf_(const char *fmt, ...) {
+    log_lock();
     va_list ap; va_start(ap, fmt);
     vfprintf(g_log ? g_log : stderr, fmt, ap);
     va_end(ap);
@@ -92,9 +102,12 @@ static void logf_(const char *fmt, ...) {
         fclose(g_log); dev_sync(); g_log = fopen("player.log", "a");
 #endif
     }
+    log_unlock();
 }
 #ifdef __PSP__
 static volatile int pw_req, pw_ack, pw_resumed, pw_timeout; /* PSP sleep handshake, see power_cb */
+static int wake_card_ms; /* how long the card took to come back after the last wake (logged) */
+static int wake_pause; /* woke from sleep mid-scene: open the pause menu instead of carrying on mid-line */
 #endif
 static void die(const char *fmt, ...) __attribute__((noreturn));
 static int script_state(void); static int script_sel(void);
@@ -406,6 +419,34 @@ static void stream_seek(Stream *s, double secs) {
     s->has_carry = 0;
 }
 
+#ifdef __PSP__
+/* sleep: file handles on the card do not survive it. Every open music/voice/ambience file is closed at its current
+ * sample before the console sleeps and reopened there after wake (retrying while the card comes back), instead of
+ * waiting for a failed read: a reopen tried before the card is back stopped that sound for the rest of the scene. */
+static off_t park_pos[NS]; static int park_on[NS];
+static void streams_park(void) { /* the audio device is closed: no callback is running */
+    for (int i = 0; i < NS; i++) {
+        Stream *s = &st[i]; park_on[i] = 0;
+        if (!s->mh || !s->path[0] || !(s->active || s->pending)) continue;
+        park_pos[i] = mpg123_tell(s->mh); park_on[i] = 1;
+        mpg123_close(s->mh);
+    }
+}
+static int streams_unpark(void) { /* returns how many sounds came back; logs any that did not */
+    int n = 0;
+    for (int i = 0; i < NS; i++) {
+        if (!park_on[i]) continue;
+        Stream *s = &st[i]; park_on[i] = 0;
+        int loop = s->loop, act = s->active, pend = s->pending; float g = s->gain, tg = s->target, sp = s->step;
+        int ok = -1;
+        for (int k = 0; k < 10 && (ok = stream_open(s, s->path, loop)) != 0; k++) sceKernelDelayThread(100000);
+        if (ok != 0) { s->active = s->pending = 0; logf_("wake: %s did not reopen\n", s->path); continue; }
+        if (park_pos[i] > 0) mpg123_seek(s->mh, park_pos[i], SEEK_SET);
+        s->active = act; s->pending = pend; s->gain = g; s->target = tg; s->step = sp; n++;
+    }
+    return n;
+}
+#endif
 static void audio_cb(void *ud, Uint8 *stream, int len);
 static int audio_open(void) {
     SDL_AudioSpec want = {0}, have;
@@ -713,11 +754,12 @@ static const Crop *crop_find(const char *rel) { for (int i = 0; i < ncrops; i++)
 
 /* GUI images: cropped overlays with screen offsets (gui/gui.txt); loaded on demand, freed per screen */
 typedef struct { char name[32]; int x, y, w, h; TexEnt *te; } Gui;
-static Gui gui[48]; static int ngui;
+#define MAXGUI 96
+static Gui gui[MAXGUI]; static int ngui;
 static void gui_manifest(void) {
     char p[512]; snprintf(p, sizeof p, "%s/gui/gui.txt", g_assets);
     FILE *f = fopen(p, "r"); if (!f) die("gui.txt missing\n");
-    while (ngui < 48 && fscanf(f, "%31s %d %d %d %d", gui[ngui].name, &gui[ngui].x, &gui[ngui].y, &gui[ngui].w, &gui[ngui].h) == 5) ngui++;
+    while (ngui < MAXGUI && fscanf(f, "%31s %d %d %d %d", gui[ngui].name, &gui[ngui].x, &gui[ngui].y, &gui[ngui].w, &gui[ngui].h) == 5) ngui++;
     fclose(f);
 }
 static Gui *gui_get(const char *name) {
@@ -861,7 +903,8 @@ static void *hw_owner; /* the Video holding the hardware stream, closed before e
  * resume the main loop reloads the decoder and the cutscene continues from its GOP. */
 static int power_cb(int unk, int arg, void *common) {
     (void)unk; (void)common;
-    if (arg & PSP_POWER_CB_SUSPENDING) {
+    /* STANDBY: the power switch held to switch the console off: park and autosave the same way (no resume follows) */
+    if ((arg & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) && !pw_req) {
         pw_resumed = 0; pw_ack = 0; pw_req = 1;
         for (int i = 0; i < 300 && !pw_ack; i++) sceKernelDelayThread(10000); /* scene loads take up to ~0.8 s */
         pw_timeout = !pw_ack;
@@ -970,22 +1013,31 @@ static void power_poll(void) {
     pak_close(); /* reopened on the first read after wake */
     SDL_CloseAudioDevice(audio_dev); /* the audio thread and its hardware channel do not survive sleep: rebuilt on wake */
     audio_dev = 0;
+    streams_park();
     sceGeDrawSync(0);
     sceDisplayWaitVblankStart();
     logf_("sleep: decoder parked%s, audio closed\n", vd ? " (cutscene playing)" : "");
-    if (g_log) { fclose(g_log); g_log = NULL; }
+    log_lock(); if (g_log) { fclose(g_log); g_log = NULL; } log_unlock();
     dev_sync();
     pw_ack = 1;
     while (!pw_resumed) sceKernelDelayThread(20000);
     pw_req = 0;
     sceKernelDelayThread(200000); /* let the memory stick come back before touching files */
+    { /* and wait (up to 3 s more) until it really reads: a slow card made the first texture, sound and video reads
+         after wake fail */
+        int tries = 0;
+        for (; tries < 30; tries++) { FILE *f = fopen("player.log", "rb"); if (f) { fclose(f); break; } sceKernelDelayThread(100000); }
+        wake_card_ms = tries * 100;
+    }
     pf_pause = 0; if (pf_sem) SDL_SemPost(pf_sem);
-    g_log = fopen("player.log", "a");
-    logf_("wake%s\n", pw_timeout ? " (sleep came before the decoder was parked)" : "");
+    log_lock(); g_log = fopen("player.log", "a"); log_unlock();
+    logf_("wake%s, card ready after %d ms\n", pw_timeout ? " (sleep came before the decoder was parked)" : "", 200 + wake_card_ms);
+    int ns = streams_unpark(); /* before the audio thread starts reading them */
     int ar = -1;
     for (int i = 0; i < 10 && (ar = audio_open()) != 0; i++) sceKernelDelayThread(100000);
-    logf_("wake: audio reopened %s\n", ar == 0 ? "ok" : SDL_GetError());
+    logf_("wake: audio reopened %s, %d sound(s) back at their position\n", ar == 0 ? "ok" : SDL_GetError(), ns);
     wake_trace = 90;
+    wake_pause = 1; /* game_frame opens the pause menu if a scene is playing */
     if (vd && vd->hw) {
         int r = avc_resume(vd->hw, (int)vd->next);
         if (r < 0) vd->ended = 1; else vd->next = r; /* video_update decodes forward to the clock's frame */
@@ -995,10 +1047,20 @@ static void power_poll(void) {
 static void video_update(Video *vd, double vt) {
     if (!vd->open || vd->ended) return;
     long target = (long)(vt * vd->fps);
+    /* a looping background far behind its clock (after sleep or a long stall): jump instead of decoding every
+       missed frame. Callers pass time minus t_start, so moving t_start moves their clock too. */
+    if (vd->loop && target - vd->next > (long)(2 * vd->fps)) {
+        vd->t_start += (double)(target - vd->next) / vd->fps;
+        target = vd->next;
+    }
 #ifdef __PSP__
     if (vd->hw) {
         int got_any = 0, guard = 0; const uint32_t *fr = NULL;
-        while (vd->next <= target && guard++ < 600) {
+        /* at most ~100 ms of decoding per displayed frame (a video that falls behind catches up over the next frames
+           instead of freezing the screen for seconds), and none once sleep is requested: the power callback waits
+           only 3 s for the decoder to be parked, and sleeping with it set up crashes the console */
+        double dl = now_s() + 0.1;
+        while (vd->next <= target && guard++ < 600 && !pw_req && !(got_any && now_s() > dl)) {
             int r = avc_next(vd->hw, vd->hwbuf, &fr); /* frames depend on each other: late frames are decoded, just not shown */
             if (r <= 0) {
                 double rw0 = now_s();
@@ -1029,7 +1091,12 @@ static void video_update(Video *vd, double vt) {
 #endif
     plm_frame_t *fr = NULL;
     int guard = 0;
-    while (vd->next <= target && guard++ < 600) {
+#ifdef __PSP__
+    double dl = now_s() + 0.1; /* as above */
+    while (vd->next <= target && guard++ < 600 && !pw_req && !(fr && now_s() > dl)) {
+#else
+    while (vd->next <= target && guard++ < 600) { /* desktop --shots jumps straight to a time: decode all of it */
+#endif
         plm_frame_t *f = plm_video_decode(vd->v);
         if (!f) {
             /* a file that yields nothing right after a rewind is dead (e.g. its handle died across PSP sleep): end it
@@ -1093,8 +1160,8 @@ static void video_draw_full(Video *vd, float a) {
 }
 
 /* ================================================================ timeline */
-enum { P_XPOS, P_XANCHOR, P_YPOS, P_YANCHOR, P_ZOOM, P_XZOOM, P_ALPHA, P_ROTATE, NPROP };
-static const char *PROPN[NPROP] = {"xpos", "xanchor", "ypos", "yanchor", "zoom", "xzoom", "alpha", "rotate"};
+enum { P_XPOS, P_XANCHOR, P_YPOS, P_YANCHOR, P_ZOOM, P_XZOOM, P_ALPHA, P_ROTATE, P_YZOOM, NPROP };
+static const char *PROPN[NPROP] = {"xpos", "xanchor", "ypos", "yanchor", "zoom", "xzoom", "alpha", "rotate", "yzoom"};
 
 typedef struct { float t, v; char interp; } Key;
 typedef struct { int img, layer, z; float t_show, t_hide; Key *k[NPROP]; int nk[NPROP]; } Obj;
@@ -1103,7 +1170,7 @@ typedef struct {
     float cx, cy, cw, ch;            /* visible box, virtual px */
     int flip, solid, movie; SDL_Color color;
 } Img;
-typedef struct { float t0, t1; char who[48]; char *text; } Sub;
+typedef struct { float t0, t1; char who[48]; char *text; int cs; } Sub; /* cs: a SUBC line (Re-Up csbox caption) */
 typedef struct { float t; int play; char file[160]; float fade; int done; } Amb;
 #define MAXIMG 96
 #define MAXVID 2
@@ -1152,7 +1219,7 @@ static int scene_load(const char *label) {
        so peak memory is not old scene + new scene */
     while (vt_gets(line, sizeof line, &fp)) {
         int id, flip; char spec[300];
-        if (sscanf(line, "IMG %d %299s %d", &id, spec, &flip) == 3 && strncmp(spec, "SOLID:", 6) && strncmp(spec, "MOVIE:", 6)) {
+        if (sscanf(line, "IMG %d %299s %d", &id, spec, &flip) == 3 && strncmp(spec, "SOLID:", 6) && strncmp(spec, "MOVIE", 5)) {
             char rel[400], ap[512]; asset_rel(rel, sizeof rel, spec); snprintf(ap, sizeof ap, "%s/%s", g_assets, rel);
             for (int i = 0; i < MAXTEX; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) texc[i].stamp = tex_stamp;
         }
@@ -1172,12 +1239,14 @@ static int scene_load(const char *label) {
             if (!strncmp(spec, "SOLID:", 6)) {
                 unsigned c = 0; sscanf(spec + 7, "%x", &c); im->solid = 1;
                 im->color = (SDL_Color){c >> 16, (c >> 8) & 255, c & 255, 255}; im->w = im->cw = 1920; im->h = im->ch = 1080;
-            } else if (!strncmp(spec, "MOVIE:", 6)) {
+            } else if (!strncmp(spec, "MOVIE:", 6) || !strncmp(spec, "MOVIE1:", 7)) {
                 im->movie = 1; im->w = im->cw = 1920; im->h = im->ch = 1080;
                 if (S.nvid < MAXVID) {
-                    /* Movie displayables loop by default; the ending movies are defined with loop=False */
-                    int loop = strstr(spec + 6, "end.webm") == NULL;
-                    if (video_open(&S.vid[S.nvid], spec + 6, loop) == 0) { S.vid_img[S.nvid] = id; S.nvid++; }
+                    /* Movie displayables loop by default; the first game's ending movies are defined with loop=False,
+                       and MOVIE1: (the Re-Up's renpy.movie_cutscene endings) plays once */
+                    const char *mv = strchr(spec, ':') + 1;
+                    int loop = spec[5] != '1' && strstr(mv, "end.webm") == NULL;
+                    if (video_open(&S.vid[S.nvid], mv, loop) == 0) { S.vid_img[S.nvid] = id; S.nvid++; }
                 }
             } else {
                 char rel[400]; asset_rel(rel, sizeof rel, spec);
@@ -1195,7 +1264,11 @@ static int scene_load(const char *label) {
             int id; Obj o = {0};
             if (sscanf(line, "OBJ %d %d %d %d %f %f", &id, &o.img, &o.layer, &o.z, &o.t_show, &o.t_hide) != 6 || id < 0 || id >= 8192 ||
                 o.img < 0 || o.img >= MAXIMG || o.layer < 0 || o.layer > 1) { bad++; continue; }
-            while (id >= cap_obj) { cap_obj = cap_obj ? cap_obj * 2 : 64; S.obj = realloc(S.obj, cap_obj * sizeof(Obj)); }
+            if (id >= cap_obj) { /* out of memory: skip the object rather than write through NULL */
+                int nc = cap_obj ? cap_obj : 64; while (id >= nc) nc *= 2;
+                Obj *no = realloc(S.obj, nc * sizeof(Obj)); if (!no) { bad++; continue; }
+                S.obj = no; cap_obj = nc;
+            }
             if (id >= S.nobj) { memset(S.obj + S.nobj, 0, (id + 1 - S.nobj) * sizeof(Obj)); S.nobj = id + 1; } /* gaps: hidden */
             for (int pi = 0; pi < NPROP; pi++) free(S.obj[id].k[pi]); /* a repeated id replaces the old object */
             S.obj[id] = o;
@@ -1203,19 +1276,30 @@ static int scene_load(const char *label) {
             int id; char pn[16]; Key k;
             if (sscanf(line, "KEY %d %15s %f %f %c", &id, pn, &k.t, &k.v, &k.interp) != 5 || id < 0 || id >= S.nobj) { bad++; continue; }
             for (int pi = 0; pi < NPROP; pi++) if (!strcmp(pn, PROPN[pi])) {
-                Obj *o = &S.obj[id];
-                o->k[pi] = realloc(o->k[pi], (o->nk[pi] + 1) * sizeof(Key));
+                Obj *o = &S.obj[id]; int nk = o->nk[pi];
+                /* capacity doubles at 1, 2, 4, 8...: one realloc per key (5000+ in a Re-Up scene) fragmented the heap */
+                if (!(nk & (nk - 1))) {
+                    Key *nkp = realloc(o->k[pi], (size_t)(nk ? nk * 2 : 1) * sizeof(Key));
+                    if (!nkp) { bad++; break; }
+                    o->k[pi] = nkp;
+                }
                 o->k[pi][o->nk[pi]++] = k;
             }
-        } else if (!strcmp(kw, "SUB")) {
-            if (S.nsub >= cap_sub) { cap_sub = cap_sub ? cap_sub * 2 : 32; S.sub = realloc(S.sub, cap_sub * sizeof(Sub)); }
+        } else if (!strcmp(kw, "SUB") || !strcmp(kw, "SUBC")) {
+            if (S.nsub >= cap_sub) {
+                int nc = cap_sub ? cap_sub * 2 : 32; Sub *ns = realloc(S.sub, nc * sizeof(Sub));
+                if (!ns) { bad++; continue; }
+                S.sub = ns; cap_sub = nc;
+            }
             Sub *s = &S.sub[S.nsub];
-            if (sscanf(line, "SUB %f %f %47s", &s->t0, &s->t1, s->who) != 3) { bad++; continue; }
+            if (sscanf(line + strlen(kw), " %f %f %47s", &s->t0, &s->t1, s->who) != 3) { bad++; continue; }
+            s->cs = kw[3] == 'C';
             S.nsub++;
             if (!strcmp(s->who, "-")) s->who[0] = 0;
             for (char *c = s->who; *c; c++) if (*c == '_') *c = ' ';
             const char *bar = strstr(line, " | ");
             s->text = strdup(bar ? bar + 3 : "");
+            if (!s->text) { S.nsub--; bad++; continue; }
             for (char *c = s->text; (c = strstr(c, "\\n")); ) { *c = '\n'; memmove(c + 1, c + 2, strlen(c + 2) + 1); }
         } else if (!strcmp(kw, "AMB") && S.namb < 16) {
             Amb *a = &S.amb[S.namb]; char op[8];
@@ -1231,6 +1315,7 @@ static int scene_load(const char *label) {
     if (bad) logf_("timeline %s: %d damaged line(s) skipped (reinstall the game files if this persists)\n", label, bad);
     if (!S.label[0] || S.length < 0) { logf_("timeline %s: no SCENE line\n", label); return -1; }
     S.order = malloc(sizeof(int) * (S.nobj ? S.nobj : 1));
+    if (!S.order) { logf_("timeline %s: out of memory%s\n", label, heap_note()); return -1; }
     for (int i = 0; i < S.nobj; i++) S.order[i] = i;
     qsort(S.order, S.nobj, sizeof(int), order_layer_z);
     tex_trim(TEX_BUDGET);
@@ -1243,7 +1328,7 @@ static int scene_load(const char *label) {
 
 static float prop_at(const Obj *o, int p, float t) {
     const Key *k = o->k[p]; int n = o->nk[p];
-    if (!n) return (p == P_ZOOM || p == P_XZOOM || p == P_ALPHA) ? 1.0f : 0.0f;
+    if (!n) return (p == P_ZOOM || p == P_XZOOM || p == P_YZOOM || p == P_ALPHA) ? 1.0f : 0.0f;
     float v = k[0].v;
     for (int i = 0; i < n; i++) {
         if (k[i].t <= t) { v = k[i].v; continue; }
@@ -1264,7 +1349,7 @@ static void draw_obj(const Obj *o, float t) {
     if (a <= 0.003f) return;
     if (a > 1) a = 1;
     float zoom = prop_at(o, P_ZOOM, t), xz = prop_at(o, P_XZOOM, t);
-    float sx = zoom * fabsf(xz), sy = zoom;
+    float sx = zoom * fabsf(xz), sy = zoom * fabsf(prop_at(o, P_YZOOM, t));
     float W = im->w * sx, H = im->h * sy;
     float x = prop_at(o, P_XPOS, t) * 1920 - prop_at(o, P_XANCHOR, t) * W;
     float y = prop_at(o, P_YPOS, t) * 1080 - prop_at(o, P_YANCHOR, t) * H;
@@ -1329,8 +1414,9 @@ static void videos_update(float t) {
 }
 
 /* ================================================================ persistence (endings, settings, saves) */
-#define NEND 15
-static char seen_endings[NEND][16]; static int nseen; /* in order reached (tracker lists newest first) */
+#define NEND_MAX 32 /* array size; the game's own count is nend_total (endings.txt: 15 in Class of '09, 7 in the Re-Up) */
+static char seen_endings[NEND_MAX][16]; static int nseen; /* in order reached (tracker lists newest first) */
+static int nend_total = 15;
 static int seen_tip, new_ending;
 
 static int sd_dirty; /* a save file changed since the last copy to system save data (see sd_pump) */
@@ -1377,6 +1463,7 @@ static FILE *safe_open(const char *path) {
 static int box_alpha = 0; /* Options > Text Box: 0 solid, 1 75%, 2 50% */
 static int mark_seen = 1; /* Options > Seen Choices: 1 dims options whose scene was already played, 0 the original look */
 static int text_size = 1; /* Options > Text Size: 0 Small (the original layout), 1 Medium, 2 Large */
+static int start_alt; /* NEXT alt A,B (the Re-Up's opening): 0 = B next, 1 = A next (persistent.start_label_jump) */
 #define NSEEN_BITS 1024
 static unsigned char seen_scene[NSEEN_BITS / 8];
 static int scene_num(const char *label) { int n; return sscanf(label, "scene_%d", &n) == 1 && n >= 0 && n < NSEEN_BITS ? n : -1; }
@@ -1400,12 +1487,18 @@ static int save_file(const char *path, const char *data, int len) {
     return r;
 }
 static void persist_save(void) {
-    char b[1024]; int n;
+    /* ~500 bytes today (a 256-digit "seen" line, up to NEND_MAX "end" lines): sized with room, and every append
+       is bounded, so a longer file can never run past the buffer; sd_complete rejects a file cut short */
+    char b[2048]; int n;
+#define PS_APPEND(...) do { if (n < (int)sizeof b) { int k_ = snprintf(b + n, sizeof b - n, __VA_ARGS__); n = k_ < 0 ? n : n + k_; } } while (0)
     n = snprintf(b, sizeof b, "stamp %ld\nvol %d %d\ntip %d\nnew %d\ntsize %d\nbox %d\nmark %d\n", (long)time(NULL), (int)(vol_scene * 100 + .5f), (int)(vol_ui * 100 + .5f), seen_tip, new_ending, text_size, box_alpha, mark_seen);
-    for (int i = 0; i < nseen; i++) n += snprintf(b + n, sizeof b - n, "end %s\n", seen_endings[i]); /* 15 x 20 bytes at most */
-    n += snprintf(b + n, sizeof b - n, "seen ");
-    for (int i = 0; i < NSEEN_BITS / 8; i++) n += snprintf(b + n, sizeof b - n, "%02x", seen_scene[i]);
-    n += snprintf(b + n, sizeof b - n, "\n");
+    if (reup) PS_APPEND("startalt %d\n", start_alt);
+    for (int i = 0; i < nseen; i++) PS_APPEND("end %s\n", seen_endings[i]);
+    PS_APPEND("seen ");
+    for (int i = 0; i < NSEEN_BITS / 8; i++) PS_APPEND("%02x", seen_scene[i]);
+    PS_APPEND("\n");
+#undef PS_APPEND
+    if (n >= (int)sizeof b) { logf_("persist.txt too long, not written\n"); return; } /* keep the last good file */
     save_file("persist.txt", b, n);
 }
 static void persist_load(void) {
@@ -1424,7 +1517,8 @@ static void persist_load(void) {
         else if (sscanf(line, "box %d", &a) == 1 && a >= 0 && a <= 2) box_alpha = a;
         else if (sscanf(line, "mark %d", &a) == 1 && a >= 0 && a <= 1) mark_seen = a;
         else if (sscanf(line, "new %d", &a) == 1) new_ending = a != 0;
-        else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND) {
+        else if (sscanf(line, "startalt %d", &a) == 1) start_alt = a != 0;
+        else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND_MAX) {
             int dup = 0; for (int i = 0; i < nseen; i++) dup |= !strcmp(seen_endings[i], e);
             if (!dup) snprintf(seen_endings[nseen++], 16, "%s", e);
         }
@@ -1433,7 +1527,7 @@ static void persist_load(void) {
 }
 static void ending_reached(const char *id) {
     for (int i = 0; i < nseen; i++) if (!strcmp(seen_endings[i], id)) return;
-    if (nseen < NEND) snprintf(seen_endings[nseen++], 16, "%s", id);
+    if (nseen < NEND_MAX) snprintf(seen_endings[nseen++], 16, "%s", id);
     new_ending = 1;
     persist_save();
 }
@@ -1543,17 +1637,18 @@ static int sd_start(int mode, int size) {
     sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_UNKNOWN, &sd_p.base.buttonSwap);
     sd_p.base.graphicsThread = 0x11; sd_p.base.accessThread = 0x13; sd_p.base.fontThread = 0x12; sd_p.base.soundThread = 0x10;
     sd_p.mode = mode; sd_p.overwrite = 1; sd_p.focus = PSP_UTILITY_SAVEDATA_FOCUS_LATEST;
-    strcpy(sd_p.gameName, "CLASSOF09"); strcpy(sd_p.saveName, "DATA"); strcpy(sd_p.fileName, "DATA.BIN");
+    snprintf(sd_p.gameName, sizeof sd_p.gameName, "%s", g_game_id); /* PSP/SAVEDATA/<id>DATA: one entry per game */
+    strcpy(sd_p.saveName, "DATA"); strcpy(sd_p.fileName, "DATA.BIN");
     sd_p.dataBuf = sd_buf; sd_p.dataBufSize = SD_MAX; sd_p.dataSize = (SceSize)size;
     /* the 1536-byte (firmware 2.00+) layout: secureVersion 0, 2 and 3 need a key, and without one the utility
      * fails with 0x80110388 (SAVE_PARAM). 1 = no key: the save is stored unencrypted. */
     sd_p.secureVersion = 1;
     if (mode == PSP_UTILITY_SAVEDATA_AUTOSAVE) {
-        snprintf(sd_p.sfoParam.title, sizeof sd_p.sfoParam.title, "Class of '09");
+        snprintf(sd_p.sfoParam.title, sizeof sd_p.sfoParam.title, "%s", g_title);
         snprintf(sd_p.sfoParam.savedataTitle, sizeof sd_p.sfoParam.savedataTitle, "Progress and settings");
         char when[40] = "";
         if (slots[0].used) { time_t w = (time_t)slots[0].when; struct tm *tm = localtime(&w); if (tm) strftime(when, sizeof when, "%b %d %Y, %H:%M", tm); }
-        snprintf(sd_p.sfoParam.detail, sizeof sd_p.sfoParam.detail, "Endings found: %d of %d\n%s%s%s", nseen, NEND,
+        snprintf(sd_p.sfoParam.detail, sizeof sd_p.sfoParam.detail, "Endings found: %d of %d\n%s%s%s", nseen, nend_total,
                  slots[0].used ? "Last played: " : "", when, slots[0].used ? "" : "No game in progress");
         sd_p.sfoParam.parentalLevel = 1;
         if (sd_icon) { sd_p.icon0FileData.buf = sd_icon; sd_p.icon0FileData.bufSize = sd_p.icon0FileData.size = (SceSize)sd_icon_n; }
@@ -1596,7 +1691,11 @@ static void sd_pump(void) {
             if (sd_p.base.result < 0) {
                 if (!sd_fails) logf_("savedata: write failed %08x\n", sd_p.base.result);
                 sd_dirty = ++sd_fails < 3; /* then wait for the next save (safe_commit sets sd_dirty) */
-            } else sd_fails = 0;
+            } else {
+                static int logged; /* the first copy of a run, and the first after a failure */
+                if (!logged || sd_fails) logf_("savedata: copied %d bytes\n", (int)sd_p.dataSize);
+                logged = 1; sd_fails = 0;
+            }
             sd_last = now_s();
         }
         return;
@@ -1643,7 +1742,10 @@ static void sd_restore(void) {
     logf_("savedata: restored %d file(s)%s\n", restored, newer_local ? ", local copy newer" : "");
 }
 static void sd_finish(void) { sd_wait(3); }
+/* a copy to system save data is running or due (not one waiting out failed retries) */
+static int sd_pending(void) { return sd_busy || (sd_dirty && !sd_fails); }
 #else
+static int sd_pending(void) { return 0; }
 static void sd_note(const char *path, const char *data, int len) { (void)path; (void)data; (void)len; }
 static void sd_pump(void) { sd_dirty = 0; }
 static void sd_flush(double secs) { (void)secs; }
@@ -1651,7 +1753,7 @@ static void sd_restore(void) {}
 #endif
 
 /* ================================================================ fonts / shared UI */
-static Font f_dlg_s[3], f_name, f_choice_s[3], f_ui, f_small, f_text, f_joy;
+static Font f_dlg_s[3], f_name, f_choice_s[3], f_ui, f_small, f_text, f_joy, f_cs_s[3];
 #define f_dlg (f_dlg_s[text_size])
 #define f_choice (f_choice_s[text_size])
 #define CHOICE_PITCH (17 + text_size)
@@ -1673,6 +1775,7 @@ typedef struct { char text[160]; char target[64]; } Opt;
 static Opt opts[8]; static int nopts, sel;
 static int menu_open;
 static double menu_t0;
+static int laptop_open; /* menu_open as the Re-Up's laptop (NEXT screen search_engine_screen,<target>): one option */
 
 static void menu_load(const char *mid) {
     char p[512]; snprintf(p, sizeof p, "%s/tl/menus.txt", g_assets);
@@ -1706,6 +1809,17 @@ static double vo_pos_at(float t, int *seek_idx) {
 }
 
 static int end_seen_before; /* the ending now playing was reached before: X skips it */
+/* the scene a NEXT jump/alt goes to; `take` (leaving the scene for real) moves an alt to its other target */
+static void next_target(char *out, size_t n, int take) {
+    snprintf(out, n, "%s", S.next);
+    if (strcmp(S.next_kind, "alt")) return;
+    char *comma = strchr(out, ',');
+    if (!comma) return;
+    *comma = 0;
+    if (!start_alt) memmove(out, comma + 1, strlen(comma + 1) + 1);
+    if (take) { start_alt = !start_alt; persist_save(); }
+}
+static int next_is_jump(void) { return !strcmp(S.next_kind, "jump") || !strcmp(S.next_kind, "alt"); }
 /* queue the images of scene `label` that are not in the texture cache yet */
 static void preload_scene(const char *label) {
 #ifdef __PSP__
@@ -1719,7 +1833,7 @@ static void preload_scene(const char *label) {
     while (vt_gets(line, sizeof line, &fp)) {
         int id, flip; char spec[300];
         if (strncmp(line, "IMG ", 4) || sscanf(line, "IMG %d %299s %d", &id, spec, &flip) != 3) continue;
-        if (!strncmp(spec, "SOLID:", 6) || !strncmp(spec, "MOVIE:", 6)) continue;
+        if (!strncmp(spec, "SOLID:", 6) || !strncmp(spec, "MOVIE", 5)) continue;
         char ap[512]; asset_path(ap, sizeof ap, spec);
         int cached = 0;
         for (int i = 0; i < MAXTEX && !cached; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) cached = 1;
@@ -1759,7 +1873,7 @@ static void start_scene_at(const char *label_in, float t0) {
     int last = -1;
     for (int i = 0; i < S.namb; i++) if (S.amb[i].t <= t0 + 1e-4f) { S.amb[i].done = 1; last = i; }
     if (last >= 0) { if (S.amb[last].play) snd_play(S_AMB, S.amb[last].file, 1, t0 > 0 ? 0.5f : S.amb[last].fade); else snd_stop(S_AMB, 0); }
-    menu_open = 0;
+    menu_open = laptop_open = 0;
     clock_run = 1;
 }
 
@@ -1811,11 +1925,25 @@ static void backlog_add(const Sub *s) {
     snprintf(blog[blog_head].text, sizeof blog[0].text, "%s", s->text);
     blog_head = (blog_head + 1) % NLOG; if (blog_n < NLOG) blog_n++;
 }
+/* the Re-Up's `csbox` lines: no text box or name, yellow text with a black outline, left edge at x 550 of 1920 and
+   top at y 907 (the say window's dialogue position plus the screen's xoffset 230 / yoffset 50) */
+static void draw_cs(const Sub *cur) {
+    const Font *f = &f_cs_s[text_size];
+    static const int cw[3] = {250, 320, 330}, cp[3] = {13, 14, 15};
+    int n = text_wrap(f, 0, 0, cw[text_size], cp[text_size], cur->text, C_BLACK, 0, 0, 0);
+    int y = Y_OFF + 227, x = 137;
+    if (y + n * cp[text_size] > Y_OFF + 268) y = Y_OFF + 268 - n * cp[text_size];
+    static const signed char o[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+    for (int i = 0; i < 8; i++) text_wrap(f, x + o[i][0], y + o[i][1], cw[text_size], cp[text_size], cur->text, C_BLACK, 1, 0, 0);
+    text_wrap(f, x, y, cw[text_size], cp[text_size], cur->text, (SDL_Color){0xf7, 0xdd, 0x74, 255}, 1, 0, 0);
+}
 static void draw_say(const Sub *cur) {
+    if (cur->cs) { draw_cs(cur); return; }
     Gui *tb = gui_get("textbox");
     static const float ba[3] = {1.f, .75f, .5f};
     gui_draw("textbox", 0, (float)(270 - tb->h - tb->y), ba[box_alpha]);
-    if (cur->who[0]) text_draw(&f_name, NAME_X, Y_OFF + NAME_Y, cur->who, NULL, C_NAME, 255);
+    /* the Re-Up's gui.name_xpos/ypos are 310, 80 against the first game's 360, 70 */
+    if (cur->who[0]) text_draw(&f_name, NAME_X - (reup ? 13 : 0), Y_OFF + NAME_Y + (reup ? 2 : 0), cur->who, NULL, C_NAME, 255);
     /* Small keeps the original layout; Medium/Large use more of the notebook's width (it runs to x ~440) and
        center their (at most 3, measured over every line in the game) lines in the 57 px box */
     static const int dw[3] = {DLG_W, 350, 350}, dp[3] = {DLG_PITCH, 17, 18};
@@ -1870,6 +1998,19 @@ static void draw_choice(void) {
     }
 }
 
+/* search_engine_screen: the laptop over the scene, its one search result lit as if the pointer were on it (the
+   original lights it on hover, with the rollover sound) */
+static void draw_laptop(void) {
+    gui_draw("laptop_shell", 0, 0, 1);
+    gui_draw("laptop_screen", 0, 0, 1);
+    static double lit_at, opened; static int lit;
+    double since = now_s() - menu_t0;
+    if (opened != menu_t0) { opened = menu_t0; lit = 0; } /* just opened (a time check missed slow first frames) */
+    if (since > 0.4 && !lit) { lit = 1; lit_at = now_s(); sfx("MainMenuRollover"); }
+    if (lit) gui_draw("laptop_hover", 0, 0, now_s() - lit_at < 0.15 ? (float)((now_s() - lit_at) / 0.15) : 1);
+    gui_draw("laptop_overlay", 0, 0, 1);
+}
+
 static void draw_scene(float t) { /* the frame is cleared by the caller (main loop, shots) */
     draw_layer(0, t);
     /* Ren'Py re-shows the say and choice screens on the screens layer at every line, after any image the script put
@@ -1877,7 +2018,8 @@ static void draw_scene(float t) { /* the frame is cleared by the caller (main lo
     draw_layer(1, t);
     const Sub *cur = sub_at(t);
     if (cur) draw_say(cur);
-    if (menu_open && nopts) draw_choice();
+    if (menu_open && laptop_open) draw_laptop();
+    else if (menu_open && nopts) draw_choice();
 }
 
 /* ================================================================ app states */
@@ -1890,13 +2032,18 @@ static Video splash;
 static int pause_return_state;
 static int nm_pending;
 
-static void set_state(int s) { prev_state = state; state = s; state_t0 = now_s(); sub_sel = 0; sub_scroll = 0; }
+static void mm_video_close(void);
+static void set_state(int s) {
+    if (state == ST_MAIN && s != ST_MAIN) mm_video_close(); /* frees the decoder and its textures for the next screen */
+    prev_state = state; state = s; state_t0 = now_s(); sub_sel = 0; sub_scroll = 0;
+}
 static double st_time(void) { return now_s() - state_t0; }
 
 static void release_menu_gui(void) {
     const char *names[] = {"main_menu", "logo", "nvl", "text_access", "et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight",
                            "et_back", "et_scroll", "et_bubble", "game_menu", "about_feather", "newgame", "newgame_selected", "continue",
-                           "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected"};
+                           "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected",
+                           "hover_bar"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) gui_release(names[i]);
 }
 
@@ -1982,9 +2129,10 @@ static void prompts(int n, const char *const *pairs) {
 /* ---------------------------------------------------------------- game state */
 static void game_frame(void) {
     float t = scene_t();
-    if (!strcmp(S.label, "start") && pressed[B_OK]) { /* the opening's Skip button */
+    if (!strcmp(S.label, "start") && pressed[B_OK] && next_is_jump()) { /* the opening's Skip button */
         snd_stop(S_MOV, 0);
-        start_scene_at("scene_0002", 0); return;
+        char target[64]; next_target(target, sizeof target, 1);
+        start_scene_at(target, 0); return;
     }
     if (end_seen_before && !strncmp(S.label, "end_", 4) && pressed[B_OK] && t < S.length) {
         for (int i = 0; i < S.nvid; i++) S.vid[i].ended = 1; /* never decode forward to the new time */
@@ -1994,6 +2142,12 @@ static void game_frame(void) {
     if (pressed[B_L] && can_pause() && blog_n && !menu_open) {
         game_paused = 1; sfx("MainMenuRollover"); set_state(ST_BACKLOG); return;
     }
+#ifdef __PSP__
+    if (wake_pause) { /* back from sleep: the voice line would carry on while the player is still picking the PSP up */
+        wake_pause = 0;
+        if (can_pause() && !menu_open) { game_paused = 1; pause_return_state = ST_GAME; set_state(ST_PAUSE); return; }
+    }
+#endif
     if (pressed[B_START] && can_pause()) {
         game_paused = 1; pause_return_state = ST_GAME;
         float tp; char d[96]; save_point(t, &tp, d, sizeof d);
@@ -2033,15 +2187,27 @@ static void game_frame(void) {
     }
     { /* preload what comes next: the jump target in the scene's last 10 s, every option once the phone is up */
         static int pf_stamp = -1, pf_menu = -1;
-        if (pf_stamp != tex_stamp && !strcmp(S.next_kind, "jump") && t > S.length - 10) { pf_stamp = tex_stamp; preload_scene(S.next); }
+        if (pf_stamp != tex_stamp && next_is_jump() && t > S.length - 10) { char nx[64]; next_target(nx, sizeof nx, 0); pf_stamp = tex_stamp; preload_scene(nx); }
         if (menu_open && pf_menu != tex_stamp) { pf_menu = tex_stamp; for (int i = 0; i < nopts; i++) preload_scene(opts[i].target); }
     }
     scene_events(t);
     if (!menu_open && t >= S.length) scene_mark_seen(S.label);
     if (!menu_open && t >= S.length) {
         if (!strcmp(S.next_kind, "menu")) { menu_load(S.next); menu_open = 1; menu_t0 = now_s(); }
-        else if (!strcmp(S.next_kind, "jump")) {
-            char target[64]; snprintf(target, sizeof target, "%s", S.next); /* S is cleared while loading */
+        else if (!strcmp(S.next_kind, "screen")) {
+            const char *comma = strchr(S.next, ',');
+            nopts = 1; sel = 0; opts[0].text[0] = 0;
+            snprintf(opts[0].target, sizeof opts[0].target, "%s", comma ? comma + 1 : "");
+            if (reup && comma && !strncmp(S.next, "search_engine_screen,", 21)) { menu_open = laptop_open = 1; menu_t0 = now_s(); }
+            else { /* a screen this player does not draw: straight on to where it leads */
+                logf_("screen %.*s not drawn, going on to %s\n", comma ? (int)(comma - S.next) : 0, S.next, opts[0].target);
+                char target[64]; snprintf(target, sizeof target, "%s", opts[0].target);
+                if (!target[0]) { go_main_menu(); return; }
+                start_scene_at(target, 0); if (state == ST_GAME) autosave_now(NULL); return;
+            }
+        }
+        else if (next_is_jump()) {
+            char target[64]; next_target(target, sizeof target, 1); /* own copy: S is cleared while loading */
             start_scene_at(target, 0);
             if (state == ST_GAME) autosave_now(NULL);
             return;
@@ -2051,7 +2217,7 @@ static void game_frame(void) {
     if (menu_open) {
         if (pressed[B_UP]) sel = (sel + nopts - 1) % nopts;
         if (pressed[B_DOWN]) sel = (sel + 1) % nopts;
-        if (pressed[B_OK] && now_s() - menu_t0 > 0.25) {
+        if (pressed[B_OK] && now_s() - menu_t0 > (laptop_open ? 0.45 : 0.25)) {
             sfx("PhoneSelect");
             char target[64]; snprintf(target, sizeof target, "%s", opts[sel].target);
             start_scene_at(target, 0);
@@ -2061,6 +2227,7 @@ static void game_frame(void) {
     }
     draw_scene(t);
     if (!strcmp(S.label, "start") || (end_seen_before && !strncmp(S.label, "end_", 4))) PROMPTS("cross", "Skip");
+    else if (menu_open && laptop_open) PROMPTS("cross", "Click");
     else if (menu_open) PROMPTS("dpad_ud", "Choose", "cross", "Select");
     else if (can_skip && t < 4) { prompts_y = 4; PROMPTS("r", "Hold to skip"); prompts_y = 252; }
 }
@@ -2107,10 +2274,10 @@ static void pause_frame(void) {
     float t = scene_t();
     draw_scene(t);
     gui_draw("nvl", 0, 0, 1);
-    /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 */
+    /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 (the Re-Up: 700x395) */
     float f = (float)st_time(); if (f > 1) f = 1;
     float e = 1 - (1 - f) * (1 - f) * (1 - f);
-    float lw = 145, lh = 99, xa = 1.2f + (0.88f - 1.2f) * e;
+    float lw = reup ? 175 : 145, lh = 99, xa = 1.2f + (0.88f - 1.2f) * e;
     SDL_FRect d = {(480 - lw) * xa, (270 - lh) * 0.2f + Y_OFF, lw, lh};
     Gui *g = gui_get("logo");
     if (g->te) { SDL_SetTextureAlphaMod(g->te->tex, (Uint8)(e * 255)); SDL_RenderCopyF(ren, g->te->tex, NULL, &d); }
@@ -2329,12 +2496,12 @@ prompts:
 
 /* ---------------------------------------------------------------- ending tracker (the phone) */
 typedef struct { char id[8], from[32], preview[64]; char *text; } EndingInfo;
-static EndingInfo endinfo[NEND]; static int nendinfo;
+static EndingInfo endinfo[NEND_MAX]; static int nendinfo;
 static void endings_load(void) {
     char p[512]; snprintf(p, sizeof p, "%s/endings.txt", g_assets);
     FILE *f = fopen(p, "r"); if (!f) return;
     static char line[4096];
-    while (nendinfo < NEND && fgets(line, sizeof line, f)) {
+    while (nendinfo < NEND_MAX && fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (strncmp(line, "E ", 2)) continue;
         char *a = line + 2, *b = strchr(a, '\t'); if (!b) continue; *b++ = 0;
@@ -2346,6 +2513,7 @@ static void endings_load(void) {
         for (char *x = e->text; (x = strstr(x, "\\n")); ) { *x = '\n'; memmove(x + 1, x + 2, strlen(x + 2) + 1); }
     }
     fclose(f);
+    if (nendinfo > 0) nend_total = nendinfo; /* the tracker's "n/15" or "n/7" */
 }
 static const EndingInfo *ending_info(const char *id) { for (int i = 0; i < nendinfo; i++) if (!strcmp(endinfo[i].id, id)) return &endinfo[i]; return NULL; }
 
@@ -2355,16 +2523,16 @@ static void tracker_frame(void) {
     gui_draw("et_pda", 0, 0, 1);
     gui_draw("et_base", 0, 0, 1);
     SDL_Color hdr = {255, 255, 255, 255}, out = {0x23, 0x70, 0xbe, 255};
-    char cnt[16]; snprintf(cnt, sizeof cnt, "%d/15", nseen);
+    char cnt[16]; snprintf(cnt, sizeof cnt, "%d/%d", nseen, nend_total);
     for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 101 + dx, Y_OFF + 32 + dy, cnt, NULL, out, 255);
     text_draw(&f_joy, 101, Y_OFF + 32, cnt, NULL, hdr, 255);
-    const char *secret = nseen == NEND ? "1/1" : "0/1";
+    const char *secret = nseen >= nend_total ? "1/1" : "0/1";
     for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 172 + dx, Y_OFF + 32 + dy, secret, NULL, out, 255);
     text_draw(&f_joy, 172, Y_OFF + 32, secret, NULL, hdr, 255);
     time_t now = time(NULL); char clk[16] = ""; struct tm *ltm = localtime(&now); if (ltm) strftime(clk, sizeof clk, "%I:%M %p", ltm);
     text_draw(&f_joy, 310, Y_OFF + 15, clk, NULL, (SDL_Color){0, 0, 0xcc, 255}, 255);
 
-    int nrows = nseen + (nseen == NEND ? 1 : 0);
+    int nrows = nseen + (nseen >= nend_total ? 1 : 0);
     if (tracker_open_msg < 0) {
         if (nrows && !tracker_popup && pressed[B_UP]) { sub_sel = (sub_sel + nrows - 1) % nrows; sfx("Phone_button"); }
         if (nrows && !tracker_popup && pressed[B_DOWN]) { sub_sel = (sub_sel + 1) % nrows; sfx("Phone_button"); }
@@ -2375,8 +2543,8 @@ static void tracker_frame(void) {
             int on = r == sub_sel;
             if (on) gui_draw("et_highlight", 65, (float)(y - Y_OFF), 1);
             SDL_Color c = on ? C_WHITE : C_BLACK;
-            if (nseen == NEND && r == 0) { text_draw(&f_text, 71, y + 3, "UNKNOWN          VIDEO MESSAGE", NULL, c, 255); continue; }
-            int idx = nseen - 1 - (r - (nseen == NEND ? 1 : 0));
+            if (nseen >= nend_total && r == 0) { text_draw(&f_text, 71, y + 3, "UNKNOWN          VIDEO MESSAGE", NULL, c, 255); continue; }
+            int idx = nseen - 1 - (r - (nseen >= nend_total ? 1 : 0));
             const EndingInfo *ei = ending_info(seen_endings[idx]);
             if (!ei) continue;
             text_draw(&f_text, 71, y + 3, ei->from, NULL, c, 255);
@@ -2403,9 +2571,9 @@ static void tracker_frame(void) {
         return;
     }
     if (tracker_open_msg >= 0) PROMPTS("dpad_ud", "Scroll", "circle", "Back");
-    else if (nseen < NEND) PROMPTS("select", "Hint", "cross", "Open", "circle", "Back");
+    else if (nseen < nend_total) PROMPTS("select", "Hint", "cross", "Open", "circle", "Back");
     else PROMPTS("cross", "Open", "circle", "Back");
-    if (pressed[B_SELECT] && nseen < NEND) tracker_popup = 1; /* the original shows the tip when hovering "0/1" */
+    if (pressed[B_SELECT] && nseen < nend_total) tracker_popup = 1; /* the original shows the tip when hovering "0/1" */
     if (pressed[B_BACK] || pressed[B_START]) {
         if (tracker_open_msg >= 0) { tracker_open_msg = -1; sfx("Phone_button"); sub_scroll = 0; }
         else { sfx("Phone_close"); set_state(ST_MAIN); sub_sel = 5; }
@@ -2413,8 +2581,8 @@ static void tracker_frame(void) {
     }
     if (pressed[B_OK] && tracker_open_msg < 0 && nrows) {
         sfx("Phone_button");
-        if (nseen == NEND && sub_sel == 0) { snd_stop(S_BGM, 1.5f); release_menu_gui(); set_state(ST_GAME); start_scene_at("scene_0999", 0); return; }
-        tracker_open_msg = nseen - 1 - (sub_sel - (nseen == NEND ? 1 : 0));
+        if (nseen >= nend_total && sub_sel == 0) { snd_stop(S_BGM, 1.5f); release_menu_gui(); set_state(ST_GAME); start_scene_at("scene_0999", 0); return; }
+        tracker_open_msg = nseen - 1 - (sub_sel - (nseen >= nend_total ? 1 : 0));
         sub_scroll = 0;
     }
 }
@@ -2422,23 +2590,59 @@ static void tracker_frame(void) {
 /* ---------------------------------------------------------------- main menu */
 static const char *MM[] = {"newgame", "continue", "options", "about", "exit"};
 static Video nm_vid;
+/* the Re-Up's title screen: main_menu_bg is a 30 s looping movie (video/bg_living), main_menu.png its first frame */
+static Video mm_vid; static int mm_vid_failed; static double mm_vid_t0;
+static void mm_video_close(void) { if (mm_vid.open) video_close(&mm_vid); }
+static void reup_menu_bg(void) {
+    /* the save data copy (sd_pump) waits while the hardware decoder is in use, and this video would hold it for as long
+       as the title is up: let a pending copy finish first (about a second), showing the video's first frame */
+    if (!mm_vid.open && !mm_vid_failed && !sd_pending()) {
+        if (video_open(&mm_vid, "bg_living.webm", 1) != 0) mm_vid_failed = 1;
+        else { mm_vid_t0 = now_s(); logf_("title video started\n"); }
+    }
+    /* video_update keeps loop time relative to t_start (it adds one loop's length on each rewind): without
+       subtracting it, every frame after the first loop tried to decode the gap again (up to 600 frames) */
+    if (mm_vid.open) { video_update(&mm_vid, now_s() - mm_vid_t0 - mm_vid.t_start); if (mm_vid.has_frame) { video_draw_full(&mm_vid, 1); return; } }
+    gui_draw("main_menu", 0, 0, 1);
+}
+/* hovered: the hover bar slides in from the left under the button (from_left: xalign -1 -> x in 0.14 s, back in
+   0.48 s on hide), its _ro image on top; Exit has no bar */
+static void reup_menu_buttons(int selected) {
+    static const float posy[4] = {428, 528, 628, 728}, xa_in[4] = {0.0f, -0.03f, -0.075f, -0.14f};
+    static float xa[4] = {-1, -1, -1, -1}; static double last;
+    double now = now_s(); float dt = last > 0 && now - last < 0.25 ? (float)(now - last) : 0; last = now;
+    for (int i = 0; i < 5; i++) gui_draw(MM[i], 0, 0, 1);
+    Gui *bar = gui_get("hover_bar");
+    for (int i = 0; i < 4; i++) {
+        float target = i == selected ? xa_in[i] : -1.0f, speed = i == selected ? (1 + xa_in[i]) / 0.14f : 1 / 0.48f;
+        if (xa[i] < target) { xa[i] += speed * dt; if (xa[i] > target) xa[i] = target; }
+        else if (xa[i] > target) { xa[i] -= speed * dt; if (xa[i] < target) xa[i] = target; }
+        if (xa[i] > -0.999f && bar->te) {
+            SDL_SetTextureAlphaMod(bar->te->tex, 255);
+            SDL_FRect d = {xa[i] * (480 - bar->w), posy[i] * VS - bar->h / 2.0f + Y_OFF, (float)bar->w, (float)bar->h};
+            SDL_RenderCopyF(ren, bar->te->tex, NULL, &d);
+        }
+    }
+    if (selected >= 0 && selected < 5) { char nm[32]; snprintf(nm, sizeof nm, "%s_selected", MM[selected]); gui_draw(nm, 0, 0, 1); }
+}
 static void main_frame(void) {
     if (nm_pending) { /* "new message" animation, pre-composited over the menu (tools/assets.py conv_newmessage) */
-        if (!nm_vid.open) { if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
+        if (!nm_vid.open) { mm_video_close(); /* one hardware stream at a time */ if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
         video_update(&nm_vid, st_time());
         video_draw_full(&nm_vid, 1);
         PROMPTS("cross", "Skip");
         if (nm_vid.ended || pressed[B_OK]) { video_close(&nm_vid); nm_pending = 0; state_t0 = now_s(); pressed[B_OK] = 0; }
         return;
     }
-    gui_draw("main_menu", 0, 0, 1);
+    if (reup) reup_menu_bg(); else gui_draw("main_menu", 0, 0, 1);
     static int ng_confirm; static double ng_opened; /* New Game over a game in progress: ask first */
     if (ng_opened != state_t0) { ng_opened = state_t0; ng_confirm = 0; }
     int has_phone = nseen > 0;
     int n = 5 + has_phone;
     if (!ng_confirm && (pressed[B_UP] || pressed[B_LEFT])) { sub_sel = (sub_sel + n - 1) % n; sfx("MainMenuRollover"); }
     if (!ng_confirm && (pressed[B_DOWN] || pressed[B_RIGHT])) { sub_sel = (sub_sel + 1) % n; sfx("MainMenuRollover"); }
-    for (int i = 0; i < 5; i++) {
+    if (reup) reup_menu_buttons(sub_sel);
+    else for (int i = 0; i < 5; i++) {
         char nm[32]; snprintf(nm, sizeof nm, "%s%s", MM[i], i == sub_sel ? "_selected" : "");
         gui_draw(nm, 0, 0, 1);
     }
@@ -2457,7 +2661,7 @@ static void main_frame(void) {
         if (new_ending && fmod(st_time(), 0.8) < 0.5) fill((int)(d.x + d.w - 8), (int)d.y - 2, 9, 9, 0xff, 0x3b, 0x9a, 255);
     }
     /* main_logo_transform: xalign .7 yalign .3, 696x474 <-> 754x513 (easein .35, linear 1.5, repeat) */
-    {
+    if (!reup) {
         float ph = (float)fmod(st_time(), 1.85), s;
         if (ph < 0.35f) { float f = ph / 0.35f; f = 1 - (1 - f) * (1 - f) * (1 - f); s = 1.2f + 0.1f * f; }
         else s = 1.3f - 0.1f * ((ph - 0.35f) / 1.5f);
@@ -2527,7 +2731,12 @@ static void scene_test(void) {
         VText t; if (vt_open(&t, p)) continue;
         char kind[16], target[64];
         while (vt_gets(line, sizeof line, &t)) if (sscanf(line, "NEXT %15s %63s", kind, target) == 2) {
-            if (!strcmp(kind, "jump")) { int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], target); if (!dup && nl < 199) snprintf(labels[nl++], 64, "%s", target); }
+            if (!strcmp(kind, "jump") || !strcmp(kind, "alt") || !strcmp(kind, "screen")) {
+                for (char *tg = strtok(target, ","); tg; tg = strtok(NULL, ",")) {
+                    if (!strcmp(kind, "screen") && tg == target) continue; /* the screen's name */
+                    int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], tg); if (!dup && nl < 199) snprintf(labels[nl++], 64, "%s", tg);
+                }
+            }
             else if (!strcmp(kind, "menu") && f) {
                 rewind(f); int in = 0;
                 while (fgets(line, sizeof line, f)) {
@@ -2589,6 +2798,25 @@ static void take_shot(const char *name) {
 }
 
 /* ================================================================ main */
+static void game_txt_load(void) {
+    char p[600]; snprintf(p, sizeof p, "%s/game.txt", g_assets);
+    FILE *f = fopen(p, "r"); if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        int ok = 1; for (const char *c = line; *c; c++) ok &= (unsigned char)*c >= 32; /* text only */
+        if (!ok) continue;
+        if (!strncmp(line, "profile ", 8)) snprintf(g_profile, sizeof g_profile, "%s", line + 8);
+        else if (!strncmp(line, "id ", 3)) { /* a save data folder name: A-Z 0-9 only */
+            int good = line[3] != 0 && strlen(line + 3) <= 12; /* SceUtilitySavedataParam.gameName is char[13] */
+            for (const char *c = line + 3; *c; c++) good &= isupper((unsigned char)*c) || isdigit((unsigned char)*c);
+            if (good) snprintf(g_game_id, sizeof g_game_id, "%s", line + 3);
+        } else if (!strncmp(line, "title ", 6)) snprintf(g_title, sizeof g_title, "%s", line + 6);
+    }
+    fclose(f);
+    reup = !strcmp(g_profile, "reup");
+}
+
 int main(int argc, char **argv) {
     const char *label = NULL, *shots = NULL;
     int scenetest = 0, jumptest = 0;
@@ -2597,6 +2825,7 @@ int main(int argc, char **argv) {
     snprintf(g_assets, sizeof g_assets, ".");
     dev_init();
     g_log = fopen("player.log", "w");
+    log_mx = SDL_CreateMutex();
     logf_("start (%s)\n", g_dev);
     { /* heap size: the biggest block malloc can hand out before anything is loaded (about 21 MB on a PSP-1000) */
         size_t lo = 0, hi = 64u << 20;
@@ -2619,13 +2848,15 @@ int main(int argc, char **argv) {
         else label = argv[i];
     }
 #endif
+    game_txt_load();
+    logf_("game: %s (%s, save data %sDATA)\n", g_title, g_profile, g_game_id);
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) die("SDL_Init: %s\n", SDL_GetError());
     mpg123_init();
     int scale = 1;
 #ifndef __PSP__
     scale = (shots || scenetest) ? 1 : 2;
 #endif
-    SDL_Window *win = SDL_CreateWindow("Class of '09", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * scale, SCREEN_H * scale,
+    SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * scale, SCREEN_H * scale,
                                        (shots || scenetest) ? SDL_WINDOW_HIDDEN : 0);
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | ((shots || scenetest) ? 0 : SDL_RENDERER_PRESENTVSYNC));
     SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
@@ -2648,7 +2879,16 @@ int main(int argc, char **argv) {
     font_load(&f_choice_s[0], "choice"); font_load(&f_choice_s[1], "choice_1"); font_load(&f_choice_s[2], "choice_2");
     font_load(&f_name, "name");
     font_load(&f_ui, "ui"); font_load(&f_small, "ui_small"); font_load(&f_text, "texting"); font_load(&f_joy, "joystix");
-    gui_get("textbox")->te->keep = 1; gui_get("choice_window")->te->keep = 1;
+    if (reup) { font_load(&f_cs_s[0], "cs"); font_load(&f_cs_s[1], "cs_1"); font_load(&f_cs_s[2], "cs_2"); }
+    else f_cs_s[0] = f_cs_s[1] = f_cs_s[2] = f_dlg_s[0]; /* never used: only the Re-Up has SUBC lines */
+    { /* the say and choice boxes stay loaded; without them no scene can be shown, so say what is missing */
+        const char *keep[] = {"textbox", "choice_window"};
+        for (int i = 0; i < 2; i++) {
+            Gui *g = gui_get(keep[i]);
+            if (!g || !g->te) die("gui/%s.c9t is missing or damaged: copy the game files to the memory stick again\n", keep[i]);
+            g->te->keep = 1;
+        }
+    }
 #ifdef __PSP__
     sd_icon_load(argc > 0 && argv[0] && strstr(argv[0], "EBOOT") ? argv[0] : "EBOOT.PBP");
 #endif
@@ -2704,22 +2944,38 @@ int main(int argc, char **argv) {
 #ifndef __PSP__
     if (jumptest) {
         /* every scene from just before its end, through the real game_frame: does it land where its NEXT says? */
+        /* the labels: every tl/<label>.tl in data.pak (converter 1.1+) and any loose files */
+        static char labs[1024][64]; int nlab = 0;
+        for (int i = 0; i < npak && nlab < 1024; i++) {
+            size_t n = strlen(pak[i].name);
+            if (!strncmp(pak[i].name, "tl/", 3) && n > 6 && !strcmp(pak[i].name + n - 3, ".tl"))
+                snprintf(labs[nlab++], 64, "%.*s", (int)(n - 6), pak[i].name + 3);
+        }
         DIR *d; struct dirent *de; char p[512]; snprintf(p, sizeof p, "%s/tl", g_assets);
+        if ((d = opendir(p))) {
+            while ((de = readdir(d)) && nlab < 1024) {
+                size_t n = strlen(de->d_name);
+                if (n < 4 || strcmp(de->d_name + n - 3, ".tl")) continue;
+                int dup = 0; for (int k = 0; k < nlab; k++) dup |= !strncmp(labs[k], de->d_name, n - 3) && !labs[k][n - 3];
+                if (!dup) snprintf(labs[nlab++], 64, "%.*s", (int)(n - 3), de->d_name);
+            }
+            closedir(d);
+        }
+        if (!nlab) die("no timelines\n");
         int ok = 0, bad = 0;
-        if (!(d = opendir(p))) die("no tl dir\n");
-        while ((de = readdir(d))) {
-            char lab[64]; size_t n = strlen(de->d_name);
-            if (n < 4 || strcmp(de->d_name + n - 3, ".tl")) continue;
-            snprintf(lab, sizeof lab, "%.*s", (int)(n - 3), de->d_name);
+        for (int li = 0; li < nlab; li++) {
+            char lab[64]; snprintf(lab, sizeof lab, "%s", labs[li]);
             set_state(ST_GAME); start_scene_at(lab, 0);
             if (strcmp(S.label, lab)) { logf_("JUMPTEST FAIL %s: did not load\n", lab); bad++; continue; }
             char kind[16], nxt[64]; snprintf(kind, sizeof kind, "%s", S.next_kind); snprintf(nxt, sizeof nxt, "%s", S.next);
             char expect[64]; expect[0] = 0;
+            if (!strcmp(kind, "alt")) { next_target(nxt, sizeof nxt, 0); snprintf(kind, sizeof kind, "jump"); }
+            if (!strcmp(kind, "screen")) { char *c = strchr(nxt, ','); memmove(nxt, c ? c + 1 : nxt, strlen(c ? c + 1 : nxt) + 1); snprintf(kind, sizeof kind, "jump"); }
             start_scene_at(lab, S.length > 0.3f ? S.length - 0.3f : 0);
             double t0 = now_s(); int pressed_choice = 0;
             while (now_s() - t0 < 4) {
                 input_poll(); memset(pressed, 0, sizeof pressed);
-                if (menu_open && nopts > 0 && !pressed_choice && now_s() - menu_t0 > 0.3) { snprintf(expect, sizeof expect, "%s", opts[0].target); pressed[B_OK] = 1; pressed_choice = 1; }
+                if (menu_open && nopts > 0 && !pressed_choice && now_s() - menu_t0 > 0.5) { snprintf(expect, sizeof expect, "%s", opts[0].target); pressed[B_OK] = 1; pressed_choice = 1; }
                 if (state == ST_GAME) game_frame(); else break;
                 SDL_RenderPresent(ren);
                 if (state == ST_GAME && strcmp(S.label, lab)) break;
@@ -2728,7 +2984,6 @@ int main(int argc, char **argv) {
             int good = want ? (state == ST_GAME && !strcmp(S.label, want)) : state == ST_MAIN;
             if (good) ok++; else { bad++; logf_("JUMPTEST FAIL %s (%s %s): ended in state %d scene '%s'\n", lab, kind, nxt, state, S.label); }
         }
-        closedir(d);
         logf_("JUMPTEST DONE %d ok, %d failed\n", ok, bad);
         SDL_Quit(); return bad != 0;
     }
@@ -2739,6 +2994,7 @@ int main(int argc, char **argv) {
     while (!quit_req && state != ST_QUIT) {
 #ifdef __PSP__
         power_poll();
+        if (wake_pause && state != ST_GAME) wake_pause = 0; /* woke outside a scene: nothing to pause */
         { /* keep the screen lit while a scene plays on its own, as UMD video does: long voiced lines need no button
              presses, and the PSP dimmed (then slept) mid-scene. Only then: on choices, menus and pause the console's
              own backlight and sleep timers count as usual. */

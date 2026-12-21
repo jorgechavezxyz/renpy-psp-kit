@@ -1,6 +1,6 @@
 # 6. Testing
 
-Four layers, fastest first. Every hook below is implemented in `ports/class09/runtime/src/player.c`. Keep them
+Five layers, fastest first. Every hook below is implemented in `ports/class09/runtime/src/player.c`. Keep them
 when starting a new player from it.
 
 ## 1. Desktop player (seconds per iteration)
@@ -12,10 +12,22 @@ player <assets_dir> --scenetest             load every scene; report slowest loa
 player <assets_dir> --jumptest              play the end of every scene; check where each one lands
 player <assets_dir> [label] --script FILE   scripted input (below); shots saved as shot_<name>.png in cwd
 ```
+Both tests find their scenes in `data.pak` or in loose files. **Check the count they report, not only "0 failed":** after the
+timelines moved into `data.pak`, `--jumptest` found no scenes and still reported `0 ok, 0 failed`.
+Current results: The Re-Up 162/162 in both; Class of '09 176 scenes loaded, 177/177 jumps.
+
 Run ASan/UBSan builds of scenetest, jumptest and a menu tour after big changes. Also run clang's analyzer and strict
 warnings.
 
-## 2. Reference frames (does it look like the original?)
+## 2. Asset audit (is everything there, at the right size?)
+```
+python -I common/tools/audit_install.py <out>/PSP/GAME/<ID>
+```
+Checks the converted folder against its own timelines: every voice track, ambience, image, movie, jump and menu target;
+textures against the largest size they are drawn at; formats and card space. Exit code 1 on any problem, about 3 s per
+game. Also read its list of files no timeline uses. Both games pass with 0 problems.
+
+## 3. Reference frames (does it look like the original?)
 - Install `common/qa/zz_refcap.rpy` into a **copy** of the game. It uses its own save directory, so real saves are
   untouched.
 - Run it with the matching Ren'Py SDK:
@@ -26,7 +38,7 @@ warnings.
   [Ren'Py | port | diff ×4], plus mean absolute error. Class of '09 reached 0.9–5.5 / 255.
 - Env var names start with `C09_`. Rename them for new ports, or leave them.
 
-## 3. PPSSPP (does it run on PSP code paths?)
+## 4. PPSSPP (does it run on PSP code paths?)
 Copy a build to `~/.config/ppsspp/PSP/GAME/<ID>/` and start
 `/Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL <that>/EBOOT.PBP`. Files next to the EBOOT control it:
 
@@ -59,10 +71,27 @@ quit
 ```
 Grep the log for `SCRIPT`, `scene ...: load N ms`, `hardware video ok`, `fail`.
 
-**On-device `shot` is black in PPSSPP** (the framebuffer stays on the GPU). Screenshot the PPSSPP window instead,
-or use the desktop build for pictures.
+**On-device `shot` can't be trusted in PPSSPP.** The framebuffer stays on the GPU, so a shot is black or shows an *older*
+frame. Use the state log (`log <text>`) as proof, and the PPSSPP window or the desktop build for pictures.
 
-## 4. Real PSP (the only test of video, sleep and speed)
+PPSSPP stays open after the game exits, so end scripted runs with a timeout. `avc: finish` as the log's last line means the
+player shut down cleanly.
+
+### Recipes worth running on every release
+| Test | How | Expect |
+|---|---|---|
+| Idle title | `wait 100` on the title, past several loops of any video, logging as you go | frame rate steady to the end |
+| Sleep mid-scene | `sleep` during a voiced line | autosave, both sounds back at their position, pause menu open, resumes |
+| Sleep in a cutscene | `sleep` while an ending movie plays | "resumed at frame N", movie runs to its end |
+| Sleep on the title | `sleep` with a title video or music playing | no stall, video and music back |
+| Damaged saves | Overwrite `persist.txt` and `saves/slot0.txt` with junk, start again | both restored from the system save data |
+| Save data on the title | Change an option, go back to a title with video | the system copy finishes before the video opens |
+| Both games installed | Play one, then the other | separate saves, titles and icons |
+
+The `sleep` command runs the player's own park and resume code. It doesn't make file handles die or the card slow to come
+back, so sleep still needs a real PSP.
+
+## 5. Real PSP (the only test of video, sleep and speed)
 - Copy with rsync, keeping `persist.txt`, `saves/` and `hwvideo.txt` on the card:
   ```
   COPYFILE_DISABLE=1 rsync -a --delete -f 'P persist.txt' -f 'P saves/' -f 'P hwvideo.txt' \
@@ -73,7 +102,9 @@ or use the desktop build for pictures.
 - A hardware test pass:
   - Cold boot, logo, title.
   - New game through the first cutscene.
+  - Leave the title screen alone for five minutes. Sleep and wake there.
   - Sleep mid-scene, wake. Sleep mid-cutscene, wake.
+  - Hold the power switch to turn the console off mid-scene, start again, resume.
   - Save, quit to the XMB, relaunch, load.
   - Skip with R held. Backlog. Options.
   - One full route to an ending.

@@ -7,7 +7,9 @@ Everything was done on an Apple Silicon Mac. Linux works the same way. On Window
 - Shell setup for every build: `export PSPDEV=~/pspdev PATH=$PATH:~/pspdev/bin`.
 - Libraries come from `psp-pacman` (bundled). Used: `sdl2`, `libmpg123`, `lz4`. The PSPSDK provides
   `pspmpeg`, `pspmpegbase`, `pspav_stub`, `psputility`, `pspdmac`, `pspge` and `psppower`.
-- Configure a PSP build: `cmake -S runtime -B build/psp -DCMAKE_TOOLCHAIN_FILE=$PSPDEV/psp/share/pspdev.cmake`.
+- Configure a PSP build:
+  `cmake -S runtime -B build/psp -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$PSPDEV/psp/share/pspdev.cmake`.
+  Without the build type you ship a larger, slower player without noticing (3.68 MB against 2.06 MB).
   The build makes `EBOOT.PBP` via `create_pbp_file()` (see `ports/class09/runtime/CMakeLists.txt`).
 
 ## Desktop build (the same player, for fast iteration)
@@ -17,7 +19,9 @@ Everything was done on an Apple Silicon Mac. Linux works the same way. On Window
   instead (see [distribution](07-distribution.md)).
 
 ## Python
-- Python 3.9+ venv with `pillow numpy lz4`. Run tools that read game data with `python -I` (isolated mode).
+- Python 3.9+ venv with `pillow numpy lz4`. macOS's own Python is 3.9, so avoid newer library features:
+  `Path.write_text(newline=...)` needs 3.10 and crashed the converter there. Use `write_bytes(text.encode("utf-8"))`,
+  which also gives the same bytes on Windows. Run tools that read game data with `python -I` (isolated mode).
 - To build the converter app: Python **3.12 with Tkinter** (Homebrew: `brew install python@3.12 python-tk@3.12`)
   and `pip install pyinstaller pillow numpy lz4`.
 
@@ -28,6 +32,8 @@ Everything was done on an Apple Silicon Mac. Linux works the same way. On Window
   `~/.config/ppsspp/PSP/GAME/<ID>/`.
 - PPSSPP is accurate enough for most work, but it is **more forgiving than real firmware** in sceMpeg, sleep and
   file-handle behaviour. See [findings](04-psp-findings.md).
+- It won't boot an EBOOT from a path with spaces: install to `~/.config/ppsspp/PSP/GAME/<ID>/`.
+- Its PSP-1000 mode is the way to check memory on the smallest model.
 
 ## Ren'Py SDK (reference oracle only)
 - The SDK version matching the game (Class of '09: 7.5.0) runs a **copy** of the game with the capture mod from

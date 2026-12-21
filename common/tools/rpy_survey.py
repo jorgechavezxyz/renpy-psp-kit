@@ -1,12 +1,14 @@
 """Size up a Ren'Py game for a PSP port. Read-only on the game folder.
 
-    python3 -I rpy_survey.py "<game install folder>" <work_dir> [--report survey.md]
+    python3 -I rpy_survey.py "<game install folder>" <work_dir> [--report survey.md] [--baseline other/survey.json]
 
 1. Finds the game/ folder, lists .rpa archives and pulls the scripts (*.rpyc) out of them into work_dir.
 2. Decompiles every .rpyc with the vendored unrpyc (copies only, inside work_dir).
 3. Counts what the scripts use (story structure, state, Python, screens, ATL, audio channels, video)
    and inventories the media (counts, sizes, image resolutions, audio length if ffprobe is on PATH).
 4. Writes a markdown report with the things that decide how hard the port is.
+5. With --baseline (the survey.json of a game that is already ported), lists what this game uses and that one didn't:
+   the work an existing extractor and player still need. Best first look at a sequel or a game by the same developer.
 
 Don't commit the work dir: it holds the game's decompiled scripts.
 """
@@ -29,8 +31,6 @@ AUD = {".mp3", ".ogg", ".opus", ".wav", ".flac", ".m4a"}
 VID = {".webm", ".mp4", ".mkv", ".ogv", ".avi", ".mpg"}
 FNT = {".ttf", ".otf", ".ttc"}
 
-PSP_RAM_MB = 24        # usable heap on a PSP-1000 for a homebrew app (~32 MB total); 2000+ has more, plan for 1000
-PSP_STICK_GB = 4       # comfortable install size on a typical memory stick
 
 
 def find_game(path):
@@ -84,7 +84,8 @@ def decompile_all(work):
     ok = bad = 0
     for f in sorted((work / "scripts").rglob("*.rpyc")):
         if f.with_suffix(".rpy").exists():
-            continue  # game ships its source
+            ok += 1  # the game ships its source, or an earlier run decompiled it
+            continue
         ctx = unrpyc.Context()
         try:
             unrpyc.decompile_rpyc(f, ctx, overwrite=True)
@@ -100,7 +101,7 @@ def decompile_all(work):
 
 ATL_WORDS = ["linear", "ease", "easein", "easeout", "pause", "repeat", "parallel", "block", "choice", "on ",
              "function", "alpha", "zoom", "xzoom", "yzoom", "rotate", "xalign", "yalign", "xpos", "ypos", "xoffset",
-             "yoffset", "crop", "matrixcolor", "blur", "shader", "mesh", "around", "alignaround", "spline"]
+             "yoffset", "xcenter", "ycenter", "xysize", "crop", "matrixcolor", "blur", "shader", "mesh", "around", "alignaround", "spline"]
 PATTERNS = {
     "labels": r"^\s*label\s+[\w.]+",
     "menus": r"^\s*menu\b",
@@ -120,9 +121,12 @@ PATTERNS = {
     "transforms": r"^\s*transform\s+\w+",
     "layeredimage": r"^\s*layeredimage\s",
     "image statements": r"^\s*image\s+[\w ]+=",
+    "image blocks (animated)": r"^\s*image\s+[^=\n]+:\s*$",
     "scene": r"^\s*scene\s",
     "show": r"^\s*show\s+(?!screen)",
     "hide": r"^\s*hide\s",
+    "show ... behind": r"^\s*show\s+[^\n]*\sbehind\s+\w+",
+    "hide ... with": r"^\s*hide\s+[^\n]*\swith\s+\w+",
     "with (transitions)": r"\bwith\s+\w+",
     "voice statements": r"^\s*voice\s",
     "play music": r"^\s*play\s+music\b",
@@ -168,13 +172,15 @@ def scan_scripts(work):
     api = collections.Counter()
     imports = collections.Counter()
     channels = collections.Counter()
+    assigns = collections.Counter()  # $ name = value in story files
+    called = collections.Counter()   # call screen NAME in story files
     atl = collections.Counter()
     vars_default = []
     rx = {k: re.compile(v, re.M) for k, v in PATTERNS.items()}
     for f in sorted((work / "scripts").rglob("*.rpy")):
         if f.name.startswith("zz_refcap"):
             continue  # this kit's own capture mod, if it is installed in the copy
-        src = f.read_text(errors="ignore")
+        src = f.read_text(encoding="utf-8", errors="ignore")
         c = {k: len(r.findall(src)) for k, r in rx.items()}
         counts.update(c)
         if f.name not in TEMPLATE:
@@ -184,6 +190,8 @@ def scan_scripts(work):
             story["screens"] += c["screens"]
             story["if on persistent.* only"] += len(re.findall(r"^\s*(?:if|elif)\s+[^\n]*persistent\.[^\n]*:\s*$", ssrc, re.M))
             dcalls.update(re.findall(r"^\s*\$\s*([A-Za-z_][\w.]*)\s*\(", src, re.M))
+            assigns.update(re.findall(r"^\s*\$\s*([A-Za-z_][\w.]*)\s*[-+]?=(?!=)", src, re.M))
+            called.update(re.findall(r"^\s*call\s+screen\s+(\w+)", src, re.M))
         per_file[str(f.relative_to(work / "scripts"))] = {"lines": src.count("\n"), **{k: v for k, v in c.items() if v}}
         api.update(re.findall(r"renpy\.(\w+(?:\.\w+)?)\(", src))
         imports.update(m.group(2) for m in re.finditer(r"^\s*(import|from)\s+([\w.]+)", src, re.M))
@@ -192,7 +200,7 @@ def scan_scripts(work):
         for blk in re.findall(r"(?:^\s*transform\s.*:\s*$|^\s*(?:show|scene)\s.*:\s*$)((?:\n\s{8,}.*)+)", src, re.M):
             for w in ATL_WORDS:
                 atl[w.strip()] += len(re.findall(r"\b" + re.escape(w.strip()) + r"\b", blk))
-    counts.story, counts.dcalls = story, dcalls
+    counts.story, counts.dcalls, counts.assigns, counts.called = story, dcalls, assigns, called
     return counts, per_file, api, imports, channels, atl, vars_default
 
 
@@ -264,6 +272,16 @@ def verdict(c, inv, archives, imports, atl):
     if sc["screens"] > 15 or c["screens"] > 40 or c["call screen"] > 20:
         notes.append(f"**Custom screens: {c['screens']}** ({c['call screen']} `call screen`). Each interactive one is "
                      "hand-rebuilt UI work on the PSP; stock menus (save/load/preferences) are cheap.")
+    if c.assigns:
+        notes.append(f"**Variables set inline in the story:** {', '.join(f'`{k}` ({v})' for k, v in c.assigns.most_common(8))}. "
+                     "Check each one: it is either story state or a switch that changes how lines look (The Re-Up's `csbox` "
+                     "hides the text box). Neither shows up in the condition count above.")
+    if c.called:
+        notes.append(f"**Screens the story waits on:** {', '.join(f'`{k}`' for k in c.called)}. Each is drawn by hand in "
+                     "the player, and the label it leaves for has to come from the screen's own `Jump(...)`.")
+    if sc["image blocks (animated)"]:
+        notes.append(f"**Animated images (`image x:` blocks): {sc['image blocks (animated)']}.** Frame-by-frame ones cost one "
+                     "texture per frame: drop frames, cross-fade and store them at half size.")
     if c["layeredimage"]:
         notes.append(f"**Layered images: {c['layeredimage']}.** Composite offline per used combination if the number "
                      "of combinations is small; otherwise draw layers at runtime (more textures in memory).")
@@ -280,7 +298,8 @@ def verdict(c, inv, archives, imports, atl):
         notes.append("**Text input (renpy.input):** use the PSP's on-screen keyboard (sceUtilityOsk).")
     total = sum(v["bytes"] for v in inv.values())
     notes.append(f"**Media on disk: {total / 1e9:.2f} GB** (before conversion). Rough PSP size after conversion: "
-                 "images shrink ~10-20x (1080p→272p), audio ~1.5-2x (re-encoded MP3), video ~2-4x (480x272 H.264).")
+                 "images shrink ~10-20x (1080p→272p), audio ~2x (re-encoded MP3), video ~3-12x (480x272 H.264). "
+                 "Measured: Class of '09 0.74 GB → 233 MB, The Re-Up 1.14 GB → 265 MB.")
     if inv.get("audio", {}).get("seconds"):
         notes.append(f"Audio runtime: {inv['audio']['seconds'] / 3600:.1f} h; at 96 kbps that's "
                      f"{inv['audio']['seconds'] * 12000 / 1e6:.0f} MB on the stick.")
@@ -295,12 +314,33 @@ def verdict(c, inv, archives, imports, atl):
     return notes
 
 
+def flat_counts(c, atl, api):
+    """What --baseline compares: {group: {name: count}}."""
+    return {"Script features": {k: c.story[k] for k in PATTERNS}, "`$` calls": dict(c.dcalls),
+            "Variables set in the story": dict(c.assigns), "Screens called": dict(c.called), "ATL keywords": dict(atl),
+            "renpy.* calls": dict(api)}
+
+
+def new_since(cur, base):
+    out = []
+    for group, vals in cur.items():
+        old = base.get(group, {})
+        new = [f"{k} ({v})" for k, v in sorted(vals.items(), key=lambda x: -x[1]) if v and not old.get(k)]
+        if new:
+            out.append(f"- **{group}:** {', '.join(new)}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Survey a Ren'Py game for a PSP port")
     ap.add_argument("game")
     ap.add_argument("work", help="work folder (gets the decompiled scripts; keep it private)")
     ap.add_argument("--report", default=None, help="markdown report path (default work/survey.md)")
+    ap.add_argument("--baseline", default=None, help="survey.json of an already ported game: list what is new here")
     a = ap.parse_args()
+    base = json.loads(Path(a.baseline).read_text(encoding="utf-8")).get("compare") if a.baseline else None
+    if a.baseline and base is None:
+        sys.exit("That survey.json was made by an older version of this tool: run the survey on that game again.")
     game, work = find_game(a.game), Path(a.work).expanduser()
     if str(work.resolve()).startswith(str(game.parent.resolve())):
         sys.exit("Put the work folder outside the game's install folder.")
@@ -324,6 +364,11 @@ def main():
     L = [f"# Ren'Py PSP survey: {game.parent.name}", "",
          f"Ren'Py version: {renpy_version(game)} · scripts decompiled: {ok} (failed {bad})", "",
          "## Difficulty notes", ""] + [f"- {n}" for n in verdict(c, inv, archives, imports, atl)]
+    flat = flat_counts(c, atl, api)
+    if base is not None:
+        L += ["", f"## Not used by the baseline game ({Path(a.baseline).parent.name})", "",
+              "Each entry needs a check that the existing extractor and player handle it.", ""]
+        L += new_since(flat, base) or ["Nothing: every feature counted here is also in the baseline."]
     L += ["", "## Script features", "", "| Feature | Count |", "|---|---|"]
     L[L.index("| Feature | Count |")] = "| Feature | All | Story files (not screens/gui/options.rpy) |"
     L[-1] = "|---|---|---|"
@@ -347,9 +392,9 @@ def main():
     for f, v in sorted(per_file.items(), key=lambda x: -x[1]["lines"])[:25]:
         L.append(f"| {f} | {v['lines']} | {v.get('labels', 0)} | {v.get('menus', 0)} | {v.get('if/elif', 0)} | {v.get('screens', 0)} |")
     out = Path(a.report) if a.report else work / "survey.md"
-    out.write_text("\n".join(L) + "\n")
-    (work / "survey.json").write_text(json.dumps({"counts": c, "media": inv, "channels": channels, "atl": atl,
-                                                   "api": api, "archives": archives}, indent=1, default=str))
+    out.write_text("\n".join(L) + "\n", encoding="utf-8")
+    (work / "survey.json").write_text(json.dumps({"compare": flat, "counts": c, "media": inv, "channels": channels, "atl": atl,
+                                                   "api": api, "archives": archives}, indent=1, default=str), encoding="utf-8")
     print(f"report: {out}")
 
 

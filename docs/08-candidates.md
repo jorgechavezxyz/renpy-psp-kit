@@ -16,12 +16,16 @@ Also check:
 - **Ren'Py 8 (Python 3) games** decompile with the same vendored unrpyc. Archives (`.rpa`) open with `rpa.py`.
   Custom-obfuscated archives need the game's own loader read first.
 
-## Class of '09: The Re-Up (same developer)
-*Expectation only, not surveyed yet.*
-Likely built the same way as the first game (scene voice tracks, timed lines, menu→jump), which would make it
-the cheapest next port: adapt `extract.py` to any new helper functions, add any new screens, re-run the pipeline
-and size checks. First step: run `rpy_survey.py` on a copy, then diff its `$` call names and screen list against
-the first game's.
+## Class of '09: The Re-Up (same developer): ported
+The guess was right: same structure as the first game, and by far the cheapest next port. It took the flattened timelines
+unchanged, eight new script features, a new title screen and a second converter profile. See
+[porting a related game](02-porting-process.md#porting-a-related-game).
+
+What the estimate missed:
+- It is a third bigger where it counts: 4.9 h of audio against 3.1 h, 5,543 lines against 2,524.
+- The cost was in small things the survey didn't show at the time (inline variables, z order, one custom screen). The
+  survey reports them now.
+- Its worst bug was in the title screen, not in the story.
 
 ## Slay the Princess
 *Expectation only, not surveyed yet.*
@@ -39,3 +43,13 @@ Add one row per game surveyed:
 | Game | Ren'Py | Story conditions / saved vars | Screens (story) | Audio h | Media GB | Verdict |
 |---|---|---|---|---|---|---|
 | Class of '09 | 7.5.0 | 0 / 0 (15 on persistent endings) | 0 (+3 in screens.rpy) | 3.1 | 0.74 | Simple: flattened timelines. **Ported.** |
+| Class of '09: The Re-Up | 7.5.0 | 0 / 1 (7 on persistent endings; `csbox` is presentation) | 1 (laptop search) | 4.8 | 1.14 | Simple, related: `--baseline` lists 8 new features. **Ported.** |
+
+Measured size on the card:
+
+| Game | Original | PSP | Audio | Video | Timelines + textures | Conversion |
+|---|---|---|---|---|---|---|
+| Class of '09 | 0.74 GB | 233 MB | 122 MB | 93 MB | 16.5 MB | ~3 min |
+| The Re-Up | 1.14 GB | 265 MB | 203 MB | 33 MB | 25.5 MB | ~4 min |
+
+To estimate a new game: audio hours × 43 MB, plus video minutes × 3–8 MB, plus 20–30 MB for images.

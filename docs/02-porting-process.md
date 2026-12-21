@@ -1,6 +1,6 @@
 # 2. Porting process
 
-How Class of '09 went from a Ren'Py game to a PSP homebrew app with a converter. Each step says what it is for,
+How the Class of '09 games went from a Ren'Py game to a PSP homebrew app with a converter. Each step says what it is for,
 what to produce, and the exit test. Steps 2–4 are cheap, and they are where you find out whether a game is portable.
 
 **Ground rules (every step)**
@@ -25,7 +25,8 @@ Read `survey.md`, then read the biggest story script yourself for half an hour. 
 - **Audio:** channels and how many play at once. Voice per line or per scene? Music separate from voice?
 - **Media size:** the PSP memory stick holds the result, and RAM holds one scene's textures (budget ≈ 8–16 MB).
 
-Use [candidates](08-candidates.md) to decide which architecture fits (see the table there).
+Use [candidates](08-candidates.md) to decide which architecture fits (see the table there). If the game is related to
+one that is already ported, go to [Porting a related game](#porting-a-related-game) below.
 
 ## Step 2. Platform spike (1 session): `spike0a.c`
 Build a tiny EBOOT that draws a background and 4 moving or fading sprites, plays **two MP3 streams at once**, and
@@ -54,6 +55,7 @@ See [hardware video](05-psp-video.md). Reuse `common/tools/pmfmux.py` and `commo
 - Validate: every jump target exists, every image exists, subtitles fit inside their audio, and what's reachable
   from `start` (report unreachable labels).
 - Class of '09: 177 labels, 50 menus, 15 endings, 2524 lines, 1828 sprite instances, 0 unsupported features.
+  The Re-Up: 162 labels, 30 menus, 7 endings, 5543 lines, 485 images, 0 problems.
 
 ## Step 6. Full assets
 - Images: Lanczos downscale; crop to the visible box (`crop.txt` keeps offsets). Cap at 512 px per side (the PSP
@@ -75,6 +77,9 @@ pause menu).
 - Desktop: `--scenetest` (load every scene and track the memory peak), `--jumptest` (each scene ends where it should),
   `--script` UI tours with screenshots, ASan/UBSan builds, clang analyzer.
 - PPSSPP: the same via `scenetest` / `inputscript.txt` files next to the EBOOT.
+- `common/tools/audit_install.py` on the converter's output: missing files, broken targets, oversized textures.
+- **Leave it running.** Let the title screen, a menu and a pause screen each sit for several minutes and check the frame
+  rate in the log. The Re-Up's worst bug (a crash) only showed up after its title video had looped once.
 - Audit rounds: after each feature batch, read the code for bugs. Three rounds on Class of '09 each found real
   issues (division by zero on a bad MP3, a stuck stream read, autosave inside endings, preloader racing sleep).
 
@@ -86,6 +91,8 @@ Things PPSSPP did **not** catch, in the order they bit us:
 4. Sleep/wake: black screen, then frozen → a power callback thread that parks the decoder and audio, and reopens
    file handles after resume.
 5. A free-memory check always failing (the heap owns all RAM) → check the heap's own mallinfo instead.
+6. A crash after sitting on the title screen for a while → a looping video whose clock never restarted. See
+   [looping videos](05-psp-video.md#looping-videos).
 Have the tester sleep the console mid-scene and mid-cutscene on every build that touches I/O, audio or video.
 
 ## Step 10. Release as a converter
@@ -95,13 +102,46 @@ on the user's copy and builds the EBOOT there. See [distribution](07-distributio
 
 ---
 
+## Porting a related game
+The Re-Up reused the first game's extractor, asset pipeline, player and converter. The order that worked:
+
+1. **Survey both games** and compare: `rpy_survey.py <new> <work> --baseline <old work>/survey.json`. For The Re-Up the
+   list is `csbox`, `show ... behind`, `xcenter`, `yzoom`, one animated image, one `call screen`, one `hide ... with` and
+   one `$ renpy.jump(...)`. Every one of them needed new code.
+   It can't see a feature both games have but use differently: `renpy.movie_cutscene` plays the splash in both games,
+   and also the endings in The Re-Up.
+2. **Run the old extractor on the new script** and read its warnings. It must fail loudly on anything it doesn't know.
+3. **Add features without changing the old game.** New timeline records and properties are written only when used, so the
+   first game's timelines stay byte-identical. Diff them after every change: it is the cheapest regression test there is.
+4. **Add a profile, not a fork.** One player and one converter serve both games
+   ([architecture](03-architecture.md#one-player-several-games)). Fixes then reach every game.
+5. **Rebuild the menus.** Title screens differ most: art, layout, a video background, button names.
+6. **Re-run every check on both games**, not only the new one.
+
+| What The Re-Up needed | How it was done |
+|---|---|
+| `csbox = True` around some lines | `SUBC` records: yellow outlined caption, no text box or name. The flag carries across jumps, so the extractor follows it through the scene graph |
+| `show X behind Y` | Resolved offline: X takes Y's z and everything above moves up one |
+| `xcenter`/`ycenter`, `yzoom` | Position with anchor 0.5; `yzoom` is a new sparse property |
+| Animated smoke (120 full-screen frames) | Every 3rd frame, cross-faded, stored at half size: 40 textures |
+| `$ renpy.movie_cutscene("x.webm")` in the story | `MOVIE1:` image shown over everything for the length in the WebM header, then hidden |
+| Opening alternates between two scenes | `NEXT alt A,B`; the player keeps the turn in `persist.txt` |
+| `call screen search_engine_screen` | `NEXT screen name,target`; the laptop is drawn by hand in the player |
+| `hide X with Dissolve(d)` | An alpha track from the current value to 0 |
+| Title screen with a looping movie background | Hardware video behind the menu. See the loop warning in [hardware video](05-psp-video.md#looping-videos) |
+| 5500x3000 logo with wide margins | Converted at the size it is shown, not cropped like the first game's |
+
+---
+
 ## New port checklist
 ```
 ports/<game>/
   tools/extract.py      game-specific: script → story + timelines (or bytecode)
   tools/assets.py       mostly reusable: image/audio/video/font conversion (adjust GUI lists)
   runtime/src/player.c  start from class09's; keep platform, audio, texture, save, sleep and video code
-  converter/            copy class09's; change GAME_ID, REQUIRED files, icons, names
+  converter/            copy class09's; replace the entries in profiles.py (folder id, title, DISC_ID, required files, icon art)
   PORT_LOG.md           measured numbers and decisions, as you go
 ```
-Pick a new PSP game ID folder name (8 chars, e.g. `CLASSOF09`) and a new `PARAM.SFO` title.
+Pick a new PSP game folder name (at most 12 characters, A-Z and 0-9: it is also the system save data name), a
+`PARAM.SFO` title and a **unique DISC_ID**. Emulators key save states and per-game settings on the DISC_ID, so two games
+that share one overwrite each other's.

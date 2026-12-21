@@ -8,7 +8,8 @@ contains **none of them**. The player supplies their own legally obtained copy, 
 machine builds the PSP version from it.
 
 What ships:
-- The compiled PSP player (`DATA.PSP`) and its `PARAM.SFO`. Check that no game text or art got compiled in.
+- The compiled PSP player (`DATA.PSP`) and its `PARAM.SFO`. Check that no game text or art got compiled in. Test programs
+  count too: use made-up sample text, never lines from the script.
 - The converter (Python, frozen with PyInstaller) and its tools.
 - Bundled third-party programs (ffmpeg) and libraries, under their licenses.
 - Our own app icon. Don't use the game's art or Sony's logos for the converter.
@@ -22,13 +23,16 @@ Also:
 - Don't use the game's name or logo in a way that implies an official release.
 
 ## Converter app (`ports/class09/converter/`)
+- `profiles.py`: which game a folder holds and everything that differs between games
+  ([architecture](03-architecture.md#one-player-several-games)). A new related game starts with an entry here.
 - `pipeline.py`:
   1. Find the game folder: the install folder, `game/` itself, or a macOS `.app`.
   2. Check the files it needs are there.
   3. Check ffmpeg has `libx264`, `libmp3lame` and `mpeg1video`.
-  4. Copy `script.rpyc`/`screens.rpyc` into a work folder and decompile them there.
-  5. Run `extract`, then `assets`, with progress callbacks.
-  6. Make the icons, write the PBP, and copy the release set into `<out>/PSP/GAME/<ID>/`, keeping existing saves.
+  4. Check the free space against what this game needs (measure it; don't guess: The Re-Up needs 300 MB, not 600).
+  5. Copy `script.rpyc`/`screens.rpyc` into a work folder and decompile them there.
+  6. Run `extract`, then `assets`, with progress callbacks.
+  7. Make the icons, `PARAM.SFO` and `game.txt`, write the PBP, and copy the release set into `<out>/PSP/GAME/<ID>/`, keeping existing saves.
 - `c09convert.py`: Tkinter window (guesses the GOG/Steam install path, detects mounted memory sticks, progress
   bar, Stop button, log) plus a CLI (`--game --out`).
 - `c09convert.spec`: PyInstaller. A Mac `.app` bundle or a one-file Windows `.exe`. ffmpeg/ffprobe come from
@@ -39,7 +43,7 @@ Also:
   - Pass `CREATE_NO_WINDOW` to each subprocess on Windows, or every ffmpeg call flashes a console.
   - Call `multiprocessing.freeze_support()` (unrpyc imports multiprocessing).
   - The Mac app is ad-hoc signed only: users right-click → Open the first time (no Apple developer account).
-- Conversion time for Class of '09: ~3 minutes on an M-series Mac, mostly x264.
+- Conversion time on an M-series Mac: ~3 minutes for Class of '09, ~4 for The Re-Up.
 
 ## CI builds (`.github/workflows/converter.yml`)
 - A matrix of `windows-latest`, `macos-latest` (arm64) and `macos-15-intel` (x64). The old `macos-13`/`macos-14`
@@ -50,6 +54,21 @@ Also:
   The workflow checks the encoders it needs are present.
 - PyInstaller build, then a smoke test (`--version`), then upload. Tags `v*` attach the zips to a GitHub release.
 - Typical sizes: Windows 167 MB, macOS arm64 79 MB, macOS x64 93 MB (mostly ffmpeg).
+
+## Release checklist
+1. PSP build in **Release**, then `sh converter/update_payload.sh`. `DATA.PSP` should be about 2 MB.
+2. Raise the version in `c09convert.py` **and** `c09convert.spec`.
+3. Convert every supported game from a clean copy. Run the audit, `--scenetest` and `--jumptest` on each.
+4. Run the [PPSSPP recipes](06-testing.md#recipes-worth-running-on-every-release), and a real PSP pass if one is at hand.
+   Say in the release notes what wasn't tested on hardware.
+5. Commit, tag `vN`, push the branch and the tag. **GitHub starts no tag workflows when more than three tags are pushed at
+   once**, so push one at a time.
+6. When CI is done, download one of the zips and start it: check the version it reports.
+7. Tell users whether they must convert again or can replace `EBOOT.PBP` only.
+
+Check authorship before pushing (`git log --format='%an <%ae>%n%b'`). GitHub counts co-author trailers as contributors, and
+removing one later means rewriting history, moving the tags and force-pushing. Every other clone then needs
+`git fetch && git reset --hard origin/main`.
 
 ## Licenses
 | Component | License | Obligation |

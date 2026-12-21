@@ -263,3 +263,18 @@ Handoff rule: each workstream finishes by writing its outputs in the data-contra
 - Audit 3 fixes: preloader paused (and waited for) around PSP sleep; reads finishing after pf_clear are dropped;
   backlog/autosave line tracking reset per scene; volumes clamped on load; backlog always shows one entry.
   On the card.
+
+## The Re-Up, profiles and v1.2 to v1.4 (2026-12)
+- v1.2: system save data copy, power-loss-safe writes, damaged saves restored, `data.pak`, autosave before sleep and at exit.
+- v1.3: **The Re-Up**. `converter/profiles.py` + `game.txt`: one player and one converter for both games, separate folders,
+  saves, titles and DISC_IDs. The first game's timelines stayed byte-identical. New: SUBC captions, MOVIE1, NEXT alt, NEXT
+  screen, yzoom, behind, flipbooks, hide with dissolve, a title screen with a looping video.
+- Re-Up numbers: 162 labels, 30 menus (70 choices), 7 endings, 5,543 lines (92 of them captions), 485 images; 265 MB.
+- User report: The Re-Up crashed when left on the title screen. Cause: looping video clock (docs/05, "Looping videos").
+  PPSSPP: 60 → 0.3 fps after the first 30 s loop before, steady 60 over three loops after.
+- v1.4: that fix; decoding capped per frame and stopped for sleep; audio files closed and reopened around sleep; card-ready
+  wait; wake into the pause menu; autosave at power-off; thread-safe log; bounded progress file; doubling arrays; clear error
+  for a missing text box; Python 3.9; `--jumptest` reads `data.pak`; Release payload (3.68 → 2.06 MB).
+- Asset audit of both games: 0 missing files, all scene textures at the size they are drawn, every PMF 480x272 Main@2.1.
+- Tested for v1.4: desktop scenetest and jumptest on both games; PPSSPP idle title, sleep mid-scene, on the title and in an
+  ending movie, damaged saves. **Not tested on a real PSP:** v1.4 as a whole, and The Re-Up's title fix in particular.

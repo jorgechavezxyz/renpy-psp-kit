@@ -1,4 +1,5 @@
-"""Class of '09 PSP Converter: window app (no arguments) or command line.
+"""Class of '09 PSP Converter: window app (no arguments) or command line. Converts Class of '09 or
+Class of '09: The Re-Up (the game is recognised from its script; each installs to its own folder).
 
     c09convert                          open the window
     c09convert --game DIR --out DIR     convert without a window
@@ -15,23 +16,27 @@ from pathlib import Path
 import pipeline
 
 APP = "Class of '09 PSP Converter"
-VERSION = "1.2"
+VERSION = "1.4"
 
 
 # ---------------------------------------------------------------- guesses for the two folders
+GAME_DIRS = ["Class of '09", "Class of '09 The Re-Up", "Class of '09 - The Re-Up", "Class of 09 The Re-Up"]
+
+
 def guess_game():
+    """The first install found, the first game before the Re-Up (either can be picked in the window)."""
     home = Path.home()
     cands = []
-    if sys.platform == "win32":
-        for d in ("C", "D", "E"):
-            cands += [Path(f"{d}:/GOG Games/Class of '09"), Path(f"{d}:/Program Files (x86)/GOG Galaxy/Games/Class of '09"),
-                      Path(f"{d}:/Program Files (x86)/Steam/steamapps/common/Class of '09"),
-                      Path(f"{d}:/Program Files/Steam/steamapps/common/Class of '09"),
-                      Path(f"{d}:/SteamLibrary/steamapps/common/Class of '09")]
-    else:
-        cands += [home / "Documents" / "Class of '09", home / "Applications" / "Class of '09.app",
-                  Path("/Applications/Class of '09.app"), home / "GOG Games" / "Class of '09",
-                  home / "Library/Application Support/Steam/steamapps/common/Class of '09"]
+    for n in GAME_DIRS:
+        if sys.platform == "win32":
+            for d in ("C", "D", "E"):
+                cands += [Path(f"{d}:/GOG Games/{n}"), Path(f"{d}:/Program Files (x86)/GOG Galaxy/Games/{n}"),
+                          Path(f"{d}:/Program Files (x86)/Steam/steamapps/common/{n}"),
+                          Path(f"{d}:/Program Files/Steam/steamapps/common/{n}"),
+                          Path(f"{d}:/SteamLibrary/steamapps/common/{n}")]
+        else:
+            cands += [home / "Documents" / n, home / "Applications" / f"{n}.app", Path(f"/Applications/{n}.app"),
+                      home / "GOG Games" / n, home / "Library/Application Support/Steam/steamapps/common" / n]
     for c in cands:
         try:
             pipeline.find_game(c)
@@ -56,6 +61,17 @@ def find_memory_sticks():
     return [str(r) for r in roots]
 
 
+def installed_title(dest):
+    """The game a finished conversion installed (its game.txt), for the messages."""
+    try:
+        for line in (Path(dest) / "game.txt").read_text(encoding="utf-8").splitlines():
+            if line.startswith("title "):
+                return line[6:]
+    except OSError:
+        pass
+    return "The game"
+
+
 def default_out():
     sticks = find_memory_sticks()
     return sticks[0] if sticks else str(Path.home() / "Desktop" / "Class of 09 for PSP")
@@ -71,7 +87,8 @@ def cli(args):
         print(f"\n{e}")
         return 1
     on_stick = any(str(dest).startswith(s) for s in find_memory_sticks())
-    print("\nInstalled on your memory stick." if on_stick else f"\nCopy the PSP folder in {args.out} to the root of your memory stick.")
+    print(f"\n{installed_title(dest)} is installed on your memory stick." if on_stick else
+          f"\nCopy the PSP folder in {args.out} to the root of your memory stick.")
     return 0
 
 
@@ -88,8 +105,9 @@ def gui():
     state = {"running": False, "cancel": False}
 
     ttk.Label(root, text=APP, font=("TkDefaultFont", 15, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(12, 0))
-    ttk.Label(root, text="Makes a PSP version of the game from your own copy. Nothing is downloaded, "
-                         "and your game folder is never changed.", wraplength=520).grid(row=1, column=0, columnspan=3, sticky="w", **pad)
+    ttk.Label(root, text="Makes a PSP version of Class of '09 or Class of '09: The Re-Up from your own copy. "
+                         "Nothing is downloaded, and your game folder is never changed. Each game installs to its "
+                         "own folder with its own saves, so both can be on one memory stick.", wraplength=520).grid(row=1, column=0, columnspan=3, sticky="w", **pad)
 
     game_v, out_v = tk.StringVar(value=guess_game()), tk.StringVar(value=default_out())
 
@@ -99,7 +117,7 @@ def gui():
             var.set(d)
     ttk.Label(root, text="Game folder").grid(row=2, column=0, sticky="w", **pad)
     ttk.Entry(root, textvariable=game_v, width=48).grid(row=2, column=1, sticky="we", pady=4)
-    ttk.Button(root, text="Choose…", command=lambda: pick(game_v, "Where is Class of '09 installed?")).grid(row=2, column=2, **pad)
+    ttk.Button(root, text="Choose…", command=lambda: pick(game_v, "Where is the game installed? (Class of '09 or The Re-Up)")).grid(row=2, column=2, **pad)
     ttk.Label(root, text="Save to").grid(row=3, column=0, sticky="w", **pad)
     ttk.Entry(root, textvariable=out_v, width=48).grid(row=3, column=1, sticky="we", pady=4)
     ttk.Button(root, text="Choose…", command=lambda: pick(out_v, "Memory stick, or a folder to copy from later")).grid(row=3, column=2, **pad)
@@ -156,7 +174,7 @@ def gui():
                 elif kind == "done":
                     finish(); bar["value"] = 1000; status.configure(text="Done!")
                     on_stick = any(val.startswith(s) for s in find_memory_sticks())
-                    messagebox.showinfo(APP, "Class of '09 is installed on your memory stick. Enjoy!" if on_stick else
+                    messagebox.showinfo(APP, f"{installed_title(val)} is installed on your memory stick. Enjoy!" if on_stick else
                                         f"Done! Copy the PSP folder from\n{Path(val).parents[2]}\nto the root of your memory stick.")
                 elif kind == "cancelled":
                     finish(); status.configure(text="Stopped. Converting again picks up where it left off.")
@@ -178,7 +196,7 @@ def main():
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
     ap = argparse.ArgumentParser(description=APP)
-    ap.add_argument("--game", help="folder Class of '09 is installed in")
+    ap.add_argument("--game", help="folder Class of '09 or Class of '09: The Re-Up is installed in")
     ap.add_argument("--out", help="memory stick or output folder")
     ap.add_argument("--keep-work", action="store_true", help="keep the intermediate files")
     ap.add_argument("--version", action="version", version=VERSION)

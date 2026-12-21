@@ -22,7 +22,7 @@ if len(binaries) != 2:
     raise SystemExit(f"ffmpeg and ffprobe are missing from {ffdir}")
 
 sys.path[:0] = [str(ROOT / "tools"), str(HERE / "third_party" / "unrpyc")]
-hidden = ["assets", "extract", "fontbake", "pmfmux", "pack", "unrpyc", "deobfuscate", "lz4.frame", "numpy"]
+hidden = ["assets", "extract", "fontbake", "pmfmux", "pack", "profiles", "unrpyc", "deobfuscate", "lz4.frame", "numpy"]
 hidden += collect_submodules("decompiler")
 
 a = Analysis(
@@ -43,7 +43,7 @@ if sys.platform == "darwin":
     coll = COLLECT(exe_, a.binaries, a.datas, name="Class09Converter")
     app = BUNDLE(coll, name="Class of 09 PSP Converter.app", icon=icon,
                  bundle_identifier="io.github.c09psp.converter",
-                 info_plist={"CFBundleShortVersionString": "1.2", "NSHighResolutionCapable": True,
+                 info_plist={"CFBundleShortVersionString": "1.4", "NSHighResolutionCapable": True,
                              "NSRemovableVolumesUsageDescription": "To install the game onto your PSP memory stick.",
                              "NSDocumentsFolderUsageDescription": "To read your installed copy of Class of '09."})
 else:  # one-file .exe
