@@ -27,6 +27,11 @@ What the estimate missed:
   survey reports them now.
 - Its worst bug was in the title screen, not in the story.
 
+## Class of '09: The Flip Side (same developer): ported
+The cheapest of the three to extract, and the most work on screens: a scattered title screen, narrow phones, five rotating
+openings. See [the third game](02-porting-process.md#the-third-game-the-flip-side). Its port also paid for the others: checking
+it closely against Ren'Py found timing mistakes that all three had.
+
 ## Slay the Princess
 *Expectation only, not surveyed yet.*
 Probably needs the **bytecode VM** route or more:
@@ -44,6 +49,7 @@ Add one row per game surveyed:
 |---|---|---|---|---|---|---|
 | Class of '09 | 7.5.0 | 0 / 0 (15 on persistent endings) | 0 (+3 in screens.rpy) | 3.1 | 0.74 | Simple: flattened timelines. **Ported.** |
 | Class of '09: The Re-Up | 7.5.0 | 0 / 1 (7 on persistent endings; `csbox` is presentation) | 1 (laptop search) | 4.8 | 1.14 | Simple, related: `--baseline` lists 8 new features. **Ported.** |
+| Class of '09: The Flip Side | 7.5.0 | 0 / 2 (5 on persistent endings; `csbox` is presentation) | 0 | 3.4 | 1.06 | Simple, related: `--baseline` lists 4 small things. **Ported.** |
 
 Measured size on the card:
 
@@ -51,5 +57,6 @@ Measured size on the card:
 |---|---|---|---|---|---|---|
 | Class of '09 | 0.74 GB | 233 MB | 122 MB | 93 MB | 16.5 MB | ~3 min |
 | The Re-Up | 1.14 GB | 265 MB | 203 MB | 33 MB | 25.5 MB | ~4 min |
+| The Flip Side | 1.06 GB | 203 MB | 134 MB | 37 MB | 28.4 MB | ~4 min |
 
 To estimate a new game: audio hours × 43 MB, plus video minutes × 3–8 MB, plus 20–30 MB for images.

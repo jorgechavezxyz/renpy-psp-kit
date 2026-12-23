@@ -4,9 +4,9 @@ Tools, docs and a complete worked example for porting Ren'Py visual novels to th
 a small C player that runs on real hardware (and PPSSPP), fed by assets converted offline from the user's own copy
 of the game.
 
-Two games are ported this way: **Class of '09** and **Class of '09: The Re-Up** (both Ren'Py 7.5). They run at 60 fps
-with hardware-decoded cutscenes and sleep/wake support, from one player program and one converter app for Windows and
-macOS. The full source (v1.4) is in [`ports/class09/`](ports/class09/).
+Three games are ported this way: **Class of '09**, **Class of '09: The Re-Up** and **Class of '09: The Flip Side** (all
+Ren'Py 7.5). They run at 60 fps with hardware-decoded cutscenes and sleep/wake support, from one player program and one
+converter app for Windows and macOS. The full source (after v1.4) is in [`ports/class09/`](ports/class09/).
 
 > **Never commit game files.** No images, audio, video, fonts, `.rpy`/`.rpyc`/`.rpa` files, decompiled scripts or
 > converted assets. Ports ship as code plus a converter that runs on the player's own copy. `.gitignore` blocks
@@ -19,15 +19,18 @@ macOS. The full source (v1.4) is in [`ports/class09/`](ports/class09/).
 | [`docs/`](docs/) | How to port a game, start to finish. Read in order the first time. |
 | [`common/tools/rpy_survey.py`](common/tools/rpy_survey.py) | **Start here for a new game.** Decompiles a copy and reports how hard a port will be. `--baseline` lists what it needs that an already ported game didn't. |
 | [`common/tools/audit_install.py`](common/tools/audit_install.py) | Checks a converted game folder: missing assets, broken jumps, oversized textures, wrong formats, card space. |
+| [`common/tools/check_content.py`](common/tools/check_content.py) | Searches what you are about to push for the game's own text and for private details. Run it before every push to a public repo. |
 | [`common/tools/pack.py`](common/tools/pack.py) | Packs timelines and textures into one `data.pak` (saves card space and file opens). |
 | [`common/tools/rpa.py`](common/tools/rpa.py) | Lists and extracts Ren'Py `.rpa` archives (safe index loader). |
 | [`common/tools/pbp.py`](common/tools/pbp.py) | Packs and unpacks EBOOT.PBP files and writes PARAM.SFO (for building the EBOOT on the user's machine). |
 | [`common/tools/pmfmux.py`](common/tools/pmfmux.py) | Muxes H.264 into PSP-firmware-compatible PMF movies (hardware video decoding). |
 | [`common/tools/fontbake.py`](common/tools/fontbake.py) | Bakes TTF/OTF fonts into bitmap atlases at exact pixel sizes. |
 | [`common/psp/psp_avc.c`](common/psp/psp_avc.c) | Hardware H.264 player (sceMpeg / Media Engine), with sleep/resume. |
-| [`common/qa/`](common/qa/) | Ren'Py reference-frame capture mod and the frame-diff comparer. |
+| [`common/qa/zz_refcap.rpy`](common/qa/zz_refcap.rpy), [`compare.py`](common/qa/compare.py) | Ren'Py reference-frame capture mod and the frame-diff comparer. |
+| [`common/qa/ppsspp_test.py`](common/qa/ppsspp_test.py) | Runs converted games in PPSSPP on temporary copies: every scene, plus a scripted session. |
+| [`common/qa/input_fuzz.py`](common/qa/input_fuzz.py) | Random button presses on the desktop player, several runs at once. |
 | [`common/unrpyc/`](common/unrpyc/) | Vendored unrpyc decompiler (MIT). |
-| [`ports/class09/`](ports/class09/) | The complete port of both games: player, converter, asset pipeline, converter app, CI. [Port log](ports/class09/PORT_LOG.md). |
+| [`ports/class09/`](ports/class09/) | The complete port of all three games: player, converter, asset pipeline, converter app, CI. [Port log](ports/class09/PORT_LOG.md). |
 | [`.github/workflows/`](.github/workflows/) | Builds the Class of '09 converter app for Windows and macOS. Copy it for new ports. |
 
 ## Docs

@@ -10,7 +10,12 @@ and reports:
     - images stored clearly larger than they are ever drawn (wasted RAM and card space)
     - formats the player can't use or that shouldn't ship: loose PNGs, WebM, OGG, WAV, TTF; MP3s at odd sample rates
     - PMF movies that aren't 480x272 H.264 (needs ffprobe)
+    - an ending that endings.txt doesn't list; keyframes or voice positions that go back in time
+    - leftovers: macOS ._* files, .DS_Store, half-written _part_* files
   notes
+    - pictures that are hidden before they are shown. A few are normal (the script replaces them at once); dozens mean the
+      extractor's scene clock is wrong. In the Class of '09 games it restarted where the voice starts: 73 and 70 such
+      pictures in two of the games, 3 and 0 after the fix
     - files no timeline uses (menu art and splash movies are normal here; long lists mean wasted card space)
     - size by folder, texture and audio totals, card space with 32 KB clusters
 
@@ -70,7 +75,7 @@ def asset_rel(spec):
     return root + ".png" if ext in (".jpg", ".jpeg", ".webp") else s
 
 
-def read_timelines(inst, bad, used):
+def read_timelines(inst, bad, used, never):
     """Check every reference; return {texture: largest scale it is drawn at}."""
     tls = sorted(n for n in inst.names if n.startswith("tl/") and n.endswith(".tl"))
     labels = {n[3:-3] for n in tls}
@@ -100,8 +105,10 @@ def read_timelines(inst, bad, used):
         for t in opts:
             target(t, m)
 
+    endings = {l[2:].split("\t", 1)[0].strip() for l in inst.text("endings.txt").splitlines() if l.startswith("E ")}
     for n in tls:
         where = n[3:-3]
+        last_seek, last_key = -1.0, {}
         imgs, objs, keys = {}, {}, collections.defaultdict(lambda: collections.defaultdict(list))
         for line in inst.text(n).splitlines():
             f = line.split(" ")
@@ -109,12 +116,29 @@ def read_timelines(inst, bad, used):
                 imgs[f[1]] = f[2]
             elif f[0] == "OBJ":
                 objs[f[1]] = f[2]
+                if 0 <= float(f[6]) <= float(f[5]):
+                    never.append(f"{where}: {imgs.get(f[2], '?')} shown at {f[5]}, hidden at {f[6]}")
             elif f[0] == "KEY":
+                if float(f[3]) < last_key.get((f[1], f[2]), -1.0):
+                    bad["keyframes that go back in time"].append(f"{where}: object {f[1]} {f[2]} at {f[3]}")
+                last_key[f[1], f[2]] = float(f[3])
                 keys[f[1]][f[2]].append(abs(float(f[4])))
             elif f[0] == "SCENE" and f[2] != "-":
                 need(asset_rel(f[2]), "voice track", where)
             elif f[0] == "AMB" and f[2] == "play":
                 need(asset_rel(f[3]), "ambience", where)
+            elif f[0] == "AMBIN":                # the ambience already playing when the scene starts (for loaded saves)
+                need(asset_rel(f[1]), "ambience", where)
+            elif f[0] == "EVT" and f[2] == "movie":
+                base = os.path.splitext(asset_rel(f[3]))[0]
+                need(f"video/{base}.pmf", "movie", where)
+                used.update({f"video/{base}.mp3", f"video/{base}.m1v"})
+            elif f[0] == "END" and endings and f[1] not in endings:
+                bad["ending not in endings.txt"].append(f"{where}: {f[1]}")
+            elif f[0] == "VOSEEK":
+                if float(f[1]) < last_seek:
+                    bad["voice positions out of order"].append(f"{where}: {f[1]} after {last_seek}")
+                last_seek = float(f[1])
             elif f[0] == "NEXT":
                 a = f[2] if len(f) > 2 else ""
                 if f[1] == "menu" and a not in menus:
@@ -206,8 +230,8 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_dir():
         sys.exit(__doc__)
     inst = Install(sys.argv[1])
-    bad, used = collections.defaultdict(list), set()
-    tls, menus, scale = read_timelines(inst, bad, used)
+    bad, used, never = collections.defaultdict(list), set(), []
+    tls, menus, scale = read_timelines(inst, bad, used, never)
     if not tls:
         sys.exit("No timelines (data.pak or tl/*.tl) in this folder: is it a converted game?")
     tex_bytes, tex_count, matched = check_textures(inst, scale, bad)
@@ -216,6 +240,8 @@ def main():
         if ext in (".webm", ".ogg", ".opus", ".wav", ".ttf", ".otf", ".jpg", ".webp") or \
            (ext == ".png" and not rel.startswith("fonts/")):   # font atlases stay PNG
             bad["file that shouldn't ship"].append(rel)
+        elif rel.rsplit("/", 1)[-1].startswith(("._", "_part_", ".DS_Store")):
+            bad["leftover file"].append(rel)
     kinds, seconds = check_media(inst, bad) if shutil.which("ffprobe") else ({}, 0)
 
     by = collections.Counter()
@@ -241,6 +267,9 @@ def main():
         print(f"  {n}")
     if len(unused) > 40:
         print(f"  ... {len(unused) - 40} more")
+    print(f"\npictures hidden before they are shown: {len(never)}" + (" (dozens: check the extractor's scene clock)" if len(never) > 20 else ""))
+    for x in never[:10]:
+        print(f"  {x}")
     print()
     for k, v in sorted(bad.items()):
         print(f"PROBLEM {k}: {len(v)}")

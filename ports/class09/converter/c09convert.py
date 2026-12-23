@@ -1,5 +1,6 @@
-"""Class of '09 PSP Converter: window app (no arguments) or command line. Converts Class of '09 or
-Class of '09: The Re-Up (the game is recognised from its script; each installs to its own folder).
+"""Class of '09 PSP Converter: window app (no arguments) or command line. Converts Class of '09,
+Class of '09: The Re-Up or Class of '09: The Flip Side (the game is recognised from its script; each installs to its
+own folder).
 
     c09convert                          open the window
     c09convert --game DIR --out DIR     convert without a window
@@ -20,11 +21,12 @@ VERSION = "1.4"
 
 
 # ---------------------------------------------------------------- guesses for the two folders
-GAME_DIRS = ["Class of '09", "Class of '09 The Re-Up", "Class of '09 - The Re-Up", "Class of 09 The Re-Up"]
+GAME_DIRS = ["Class of '09", "Class of '09 The Re-Up", "Class of '09 - The Re-Up", "Class of 09 The Re-Up",
+             "Class of '09 The Flip Side", "Class of '09 - The Flip Side", "Class of 09 The Flip Side"]
 
 
 def guess_game():
-    """The first install found, the first game before the Re-Up (either can be picked in the window)."""
+    """The first install found, in the order the games came out (any can be picked in the window)."""
     home = Path.home()
     cands = []
     for n in GAME_DIRS:
@@ -105,9 +107,9 @@ def gui():
     state = {"running": False, "cancel": False}
 
     ttk.Label(root, text=APP, font=("TkDefaultFont", 15, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(12, 0))
-    ttk.Label(root, text="Makes a PSP version of Class of '09 or Class of '09: The Re-Up from your own copy. "
+    ttk.Label(root, text="Makes a PSP version of Class of '09, The Re-Up or The Flip Side from your own copy. "
                          "Nothing is downloaded, and your game folder is never changed. Each game installs to its "
-                         "own folder with its own saves, so both can be on one memory stick.", wraplength=520).grid(row=1, column=0, columnspan=3, sticky="w", **pad)
+                         "own folder with its own saves, so all of them can be on one memory stick.", wraplength=520).grid(row=1, column=0, columnspan=3, sticky="w", **pad)
 
     game_v, out_v = tk.StringVar(value=guess_game()), tk.StringVar(value=default_out())
 
@@ -117,7 +119,7 @@ def gui():
             var.set(d)
     ttk.Label(root, text="Game folder").grid(row=2, column=0, sticky="w", **pad)
     ttk.Entry(root, textvariable=game_v, width=48).grid(row=2, column=1, sticky="we", pady=4)
-    ttk.Button(root, text="Choose…", command=lambda: pick(game_v, "Where is the game installed? (Class of '09 or The Re-Up)")).grid(row=2, column=2, **pad)
+    ttk.Button(root, text="Choose…", command=lambda: pick(game_v, "Where is the game installed? (Class of '09, The Re-Up or The Flip Side)")).grid(row=2, column=2, **pad)
     ttk.Label(root, text="Save to").grid(row=3, column=0, sticky="w", **pad)
     ttk.Entry(root, textvariable=out_v, width=48).grid(row=3, column=1, sticky="we", pady=4)
     ttk.Button(root, text="Choose…", command=lambda: pick(out_v, "Memory stick, or a folder to copy from later")).grid(row=3, column=2, **pad)
@@ -195,8 +197,10 @@ def main():
     for name in ("stdout", "stderr"):  # windowed Windows build has no console: printing must not crash
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w"))
+        elif hasattr(getattr(sys, name), "reconfigure"):  # a folder name the console's code page lacks must not either
+            getattr(sys, name).reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=APP)
-    ap.add_argument("--game", help="folder Class of '09 or Class of '09: The Re-Up is installed in")
+    ap.add_argument("--game", help="folder the game is installed in (Class of '09, The Re-Up or The Flip Side)")
     ap.add_argument("--out", help="memory stick or output folder")
     ap.add_argument("--keep-work", action="store_true", help="keep the intermediate files")
     ap.add_argument("--version", action="version", version=VERSION)

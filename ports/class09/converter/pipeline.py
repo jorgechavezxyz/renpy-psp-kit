@@ -1,5 +1,6 @@
 """Class of '09 PSP converter: turns the user's own copy of a game into a ready memory-stick folder.
-Handles Class of '09 and Class of '09: The Re-Up (converter/profiles.py says which is which).
+Handles Class of '09, Class of '09: The Re-Up and Class of '09: The Flip Side (converter/profiles.py says which is
+which).
 
 Nothing from the game ships with the converter. Every converted file is made here, on the user's machine, from
 their installed copy; the converter itself contains only our player program (payload/DATA.PSP), its PARAM.SFO,
@@ -7,6 +8,7 @@ the conversion tools and the MIT-licensed unrpyc decompiler. The game folder is 
 
     run(game_dir, out_dir, log=print, progress=None, cancel=None) -> path of PSP/GAME/<game id>
 """
+import hashlib
 import os
 import shutil
 import struct
@@ -48,24 +50,35 @@ def find_game(path):
             if "script.rpyc" in f and Path(r).name == "game":
                 yield Path(r)
     import itertools
+    other = None
     for c in itertools.chain([p, p / "game"], walk()):
         if (c / "script.rpyc").is_file():
-            prof = game_profile(c)
+            try:
+                prof = game_profile(c)
+            except ConvertError as e:  # another Ren'Py game next to the right one (a "GOG Games" folder): keep looking
+                other = other or e
+                continue
             missing = [r for r in prof["required"] if not (c / r).exists()]
             if missing:
                 raise ConvertError(f"This looks like {prof['short']}, but some files are missing:\n  " + "\n  ".join(missing)
                                    + "\nTry verifying or reinstalling the game.")
             return c
-    raise ConvertError(f"Couldn't find Class of '09 or Class of '09: The Re-Up in {p}.\nPick the folder the game is "
+    if other:
+        raise other
+    raise ConvertError(f"Couldn't find a Class of '09 game (the first game, The Re-Up or The Flip Side) in {p}.\nPick the folder the game is "
                        "installed in (the one containing the 'game' folder).")
 
 
 def game_profile(game):
     """Which supported game a game/ folder holds (from its compiled script; see profiles.py)."""
     try:
-        return profiles.detect(game)
+        prof = profiles.detect(game)
     except Exception as e:
         raise ConvertError(f"Couldn't read {Path(game) / 'script.rpyc'} ({e}). Is this the original, unmodified game?")
+    if not prof:
+        raise ConvertError(f"The game in {Path(game).parent} isn't one this converter knows. It converts "
+                           + ", ".join(p["short"] for p in reversed(profiles.PROFILES)) + ".")
+    return prof
 
 
 def find_ffmpeg():
@@ -127,6 +140,7 @@ def make_icons(game, media, prof):
     else:
         icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
         lg = Image.open(game / prof["logo"]).convert("RGBA")
+        lg = lg.crop(lg.getbbox())  # The Flip Side's logo has margins as wide as itself
         lg.thumbnail((118, 70), Image.LANCZOS)
         icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
     icon.filter(ImageFilter.UnsharpMask(1.0, 60, 1)).save(media / "ICON0.PNG", optimize=True)
@@ -183,13 +197,9 @@ def folder_size(p):
     return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
 
 
-def work_dir(out, prof):
-    """Intermediate files (~300 MB per game): on this computer, never on the memory stick (slow, and they could fill
-    it); one folder per game. A .c09-work left in the output folder by converter 1.0 (first game only) is still used,
-    so a stopped run picks up there."""
-    old = out / ".c09-work"
-    if prof["key"] == "c09" and old.is_dir():
-        return old
+def work_dir(prof):
+    """Intermediate files (as big as the converted game): on this computer, never on the memory stick (slow, and they
+    could fill it); one folder per game."""
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     elif sys.platform == "darwin":
@@ -199,15 +209,52 @@ def work_dir(out, prof):
     return base / "Class09Converter" / "work" / prof["id"]
 
 
-def check_space(out, dest, need):
-    """Fail before the long conversion, not after it, when the destination is too full."""
-    p = out
-    while not p.exists() and p != p.parent:
-        p = p.parent
-    have = shutil.disk_usage(p).free + (folder_size(dest) if dest.is_dir() else 0)  # an older install is replaced
-    if have < need:
-        raise ConvertError(f"There isn't enough free space in {out}: about {need // 1_000_000} MB is needed, "
-                           f"{have // 1_000_000} MB is available.")
+def work_stamp(game):
+    """What the intermediate files depend on: this converter and the game's script. A stopped run leaves them for the
+    next one, which takes every finished file as it is; after an update of either they would be the wrong ones."""
+    h = hashlib.sha256()
+    if getattr(sys, "frozen", False):  # packaged app: the tools are inside the program file
+        st = os.stat(sys.executable)
+        h.update(f"{st.st_size} {st.st_mtime_ns}".encode())
+    else:
+        for f in sorted(TOOLS.glob("*.py")) + [Path(__file__), Path(profiles.__file__)]:
+            h.update(f.read_bytes())
+    for n in ("script.rpyc", "screens.rpyc"):
+        h.update((game / n).read_bytes())
+    return h.hexdigest()
+
+
+def open_work(work, game):
+    """The work folder, emptied first unless a stopped run of this same converter and game left it."""
+    stamp, f = work_stamp(game), work / "stamp.txt"
+    if work.is_dir() and not (f.is_file() and f.read_text(encoding="ascii", errors="replace") == stamp):
+        shutil.rmtree(work, ignore_errors=True)
+        if work.is_dir() and any(work.iterdir()):
+            raise ConvertError(f"Couldn't clear old temporary files. Please delete this folder and try again:\n{work}")
+    work.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(stamp.encode("ascii"))
+
+
+def check_space(out, dest, work, need):
+    """Fail before the long conversion, not after it, when the destination or this computer's disk is too full. The
+    intermediate files take a little more than the converted game."""
+    need_work = need + 40_000_000
+    def disk(p):
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        return p
+    def size(p):
+        return folder_size(p) if p.is_dir() else 0
+    o, w = disk(out), disk(work)
+    same = os.stat(o).st_dev == os.stat(w).st_dev
+    have = shutil.disk_usage(o).free + size(dest) + (size(work) if same else 0)  # an older install is replaced
+    todo = [(out, have, need + need_work if same else need)]
+    if not same:
+        todo.append((work.parent, shutil.disk_usage(w).free + size(work), need_work))
+    for where, have, need in todo:
+        if have < need:
+            raise ConvertError(f"There isn't enough free space in {where}: about {need // 1_000_000} MB is needed, "
+                               f"{have // 1_000_000} MB is available.")
 
 
 # ---------------------------------------------------------------- the whole run
@@ -221,10 +268,10 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
     if out.resolve() == install or install in out.resolve().parents:
         raise ConvertError("Please choose an output folder outside the game's install folder.")
     dest = out / "PSP" / "GAME" / prof["id"]
-    check_space(out, dest, prof["install"])
+    work = work_dir(prof)
+    check_space(out, dest, work, prof["install"])
     ffmpeg, ffprobe = find_ffmpeg()
-    work = work_dir(out, prof)
-    work.mkdir(parents=True, exist_ok=True)
+    open_work(work, game)
     log(f"Game: {prof['short']} ({game})")
     log(f"Output: {out}")
 
@@ -243,10 +290,15 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
     extract.configure(game, script, work / "story")
     rep = extract.main(quiet=True)
     log(rep[0])
+    if len(rep) > 4:  # none in the known versions of the games: a statement or a name extract.py does not understand
+        log("Warning: parts of this version's script weren't understood and may look or sound wrong on the PSP:")
+        for line in rep[4:24]:
+            log(line)
 
     import assets
     assets.configure(game, work / "assets", work / "story" / "tl", ffmpeg, ffprobe,
-                     progress=lambda d, t, m: prog(0.05 + 0.90 * d / t, m), screens=screens, profile=prof["key"])
+                     progress=lambda d, t, m: prog(0.05 + 0.90 * d / t, m), screens=screens, profile=prof["key"],
+                     mpeg1=False)
     assets.main([p.stem for p in (work / "story" / "tl").glob("*.tl")])
 
     prog(0.96, "Making the XMB icon")
@@ -255,6 +307,8 @@ def run(game_dir, out_dir, log=print, progress=None, cancel=None, keep_work=Fals
     package(work / "assets", work / "media", dest, log, prof)
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
+    if prof["key"] == "c09":  # converter 1.0 kept its intermediate files in the output folder
+        shutil.rmtree(out / ".c09-work", ignore_errors=True)
     mb = folder_size(dest) / 1e6
     log(f"Done in {(time.time() - t0) / 60:.0f} min: {dest} ({mb:.0f} MB)")
     prog(1.0, "Done")

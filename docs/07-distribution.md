@@ -27,11 +27,12 @@ Also:
   ([architecture](03-architecture.md#one-player-several-games)). A new related game starts with an entry here.
 - `pipeline.py`:
   1. Find the game folder: the install folder, `game/` itself, or a macOS `.app`.
-  2. Check the files it needs are there.
+  2. Check the files it needs are there. Refuse a game that matches no profile.
   3. Check ffmpeg has `libx264`, `libmp3lame` and `mpeg1video`.
   4. Check the free space against what this game needs (measure it; don't guess: The Re-Up needs 300 MB, not 600).
   5. Copy `script.rpyc`/`screens.rpyc` into a work folder and decompile them there.
-  6. Run `extract`, then `assets`, with progress callbacks.
+  6. Run `extract`, then `assets`, with progress callbacks. Show the extractor's problem list in the log: it used to go to
+     a file in the work folder, which is deleted.
   7. Make the icons, `PARAM.SFO` and `game.txt`, write the PBP, and copy the release set into `<out>/PSP/GAME/<ID>/`, keeping existing saves.
 - `c09convert.py`: Tkinter window (guesses the GOG/Steam install path, detects mounted memory sticks, progress
   bar, Stop button, log) plus a CLI (`--game --out`).
@@ -41,6 +42,9 @@ Also:
   - In a frozen app `__file__` may not exist (the texture freshness check used its mtime). Guard it.
   - A windowed Windows exe has `sys.stdout = None`, so any `print` crashes. Redirect to `os.devnull` at startup.
   - Pass `CREATE_NO_WINDOW` to each subprocess on Windows, or every ffmpeg call flashes a console.
+  - Write each output file under a temporary name and rename it when done. A conversion that was stopped or ran out of
+    space otherwise leaves a short file, which the next run takes for a finished one.
+  - A console code page may lack letters in a folder name: `sys.stdout.reconfigure(errors="replace")`.
   - Call `multiprocessing.freeze_support()` (unrpyc imports multiprocessing).
   - The Mac app is ad-hoc signed only: users right-click → Open the first time (no Apple developer account).
 - Conversion time on an M-series Mac: ~3 minutes for Class of '09, ~4 for The Re-Up.
@@ -54,6 +58,14 @@ Also:
   The workflow checks the encoders it needs are present.
 - PyInstaller build, then a smoke test (`--version`), then upload. Tags `v*` attach the zips to a GitHub release.
 - Typical sizes: Windows 167 MB, macOS arm64 79 MB, macOS x64 93 MB (mostly ffmpeg).
+
+## Before every push to a public repository
+```
+python3 -I common/tools/check_content.py --repo <port> --game ~/port-work/<game>/scripts <port>/converter/payload/DATA.PSP
+```
+It compares what you are about to publish, the compiled player included, with the decompiled scripts, and looks for home
+folders and e-mail addresses. Titles, file names and everyday phrases match by chance; a line of dialogue does not. Check
+test programs as well: two lines of dialogue had slipped into an early spike as sample text.
 
 ## Release checklist
 1. PSP build in **Release**, then `sh converter/update_payload.sh`. `DATA.PSP` should be about 2 MB.

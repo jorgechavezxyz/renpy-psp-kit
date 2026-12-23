@@ -37,6 +37,8 @@ Sony's layout:
 - One hardware stream at a time. A second simultaneous video (Class of '09's "new message" animation) falls back
   to software MPEG-1 (`.m1v` + pl_mpeg).
 - Loops: `sceMpegFlushAllStream` + rewind (1.4 ms). See [looping videos](#looping-videos) for the clock.
+- **Fill the ring buffer in small steps.** Filling all of it (1 MB) at once cost a dropped frame at every loop of the title
+  video. 16 packs of 2 KB per frame, and 64 at the start or after a rewind, keep up without a hitch.
 - **Sleep:** free the decoder and file on suspend (`avc_suspend`), keep the GOP index, and after wake `avc_resume`
   rebuilds and restarts at the GOP holding the current frame (~0.5 s catch-up).
 - **Exit:** `avc_global_finish()` (sceMpegFinish + unload modules) before exiting, or the PSP powers off.
@@ -63,6 +65,8 @@ Rules that came out of it:
 480x272 H.264 at CRF 20 / ≤2.5 Mbps: Class of '09's 18 cutscenes take 88 MB. The whole install is ~233 MB: video 88, audio 116 (3.1 h of voice and
 ambience), images 15 (as `.c9t`), GUI 1, fonts 0.15, EBOOT 2.2. Burned-in subtitles stay
 readable.
+
+The Flip Side is 203 MB (3.4 h of audio, 10 minutes of video).
 
 The Re-Up is 265 MB: audio 203 (4.9 h), video 33, `data.pak` 25.5 (timelines and textures), EBOOT 3.9. Audio hours decide
 the size of a voiced game, not video.

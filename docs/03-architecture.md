@@ -11,7 +11,7 @@ user's game folder ──► converter (Python, on PC/Mac) ──► PSP/GAME/<I
 **The key decision:** all Ren'Py semantics are resolved offline. The PSP never interprets Ren'Py. For Class of '09 the
 extractor evaluates every `scene`/`show`/`hide` and ATL block into explicit keyframe tracks on the scene's voice
 clock. The player just interpolates numbers, draws textured quads and plays audio. Bugs show up on the Mac, where
-iteration is fast. The player stays small (one ~3,000-line C file plus the video module, for two games).
+iteration is fast. The player stays small (one ~3,900-line C file plus the video module, for three games).
 
 For a game with real state (variables and conditions), keep the same split but have the extractor compile to a
 small bytecode (set var, test, jump, show, say, menu) instead of flat timelines. See [candidates](08-candidates.md).
@@ -42,7 +42,7 @@ title Class of '09: The Re-Up
 ```
 `converter/profiles.py` holds everything else that differs: install folder, XMB title, DISC_ID, required files, install
 size, icon art. The converter **detects the game from its compiled script** (byte strings found only in that game), never
-from the folder name, because users rename folders. Give each game its own scratch folder too, or stopping one conversion
+from the folder name, because users rename folders. **A game that matches no profile is refused.** Give each game its own scratch folder too, or stopping one conversion
 and starting the other mixes them. Numbers such as the ending count come from data files, not constants in the player.
 
 ## Data formats
@@ -56,14 +56,16 @@ Original path → lowercase, spaces → `_`, images → `.png` (plus `.c9t`). E.
 SCENE <label> <vo file or -> <length>
 IMG <id> <asset file | SOLID:#rrggbb | MOVIE:file | MOVIE1:file> <flip 0/1>    MOVIE loops, MOVIE1 plays once
 OBJ <oid> <img id> <layer 0=master 1=screens> <z> <t_show> <t_hide or -1>
-KEY <oid> <prop> <t> <value> <S|L|E>        step / linear / ease-out (cubic)
+KEY <oid> <prop> <t> <value> <S|L|E>        step / linear / Ren'Py's easein (sine)
 SUB <t0> <t1> <who> | <text, \n for newlines>
 SUBC <t0> <t1> <who> | <text>                 caption without text box or name
 AMB <t> play <file> <fadein>  |  AMB <t> stop - <fadeout>
+AMBIN <file>                                 ambience still playing from the scene before: started when a save is loaded here
 EVT <t> <movie|screen|hide_screen> <arg>
-VOSEEK <t> <vo position>                     restart voice at this position
+VOSEEK <t> <vo position>                     restart voice at this position; before the first one the voice is silent
+END <ending id>                              reaching the end of this scene counts as this ending
 NEXT <menu|jump|return> <target>
-NEXT alt <A>,<B>                             alternates between two scenes on each new game
+NEXT alt <A>,<B>[,...]                       takes turns between these scenes on each new game
 NEXT screen <name>,<target>                  a screen the player draws itself, then the label it leaves for
 ```
 Properties: `xpos xanchor ypos yanchor zoom xzoom alpha rotate`, plus `yzoom` only where it is used. Names have spaces

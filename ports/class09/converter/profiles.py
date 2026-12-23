@@ -2,7 +2,7 @@
 
 One player program (payload/DATA.PSP) runs every game: it reads its identity from game.txt in its own folder (see
 write_game_txt), so a game needs no build of its own. Detection reads the compiled script, never the folder name:
-users rename install folders, and both games ship as "game/".
+users rename install folders, and every game ships as "game/".
 """
 import struct
 import zlib
@@ -14,30 +14,40 @@ from pathlib import Path
 #   id         PSP/GAME/<id> folder and PSP/SAVEDATA/<id>DATA (the saves of different games never mix)
 #   title      XMB title (PARAM.SFO) and the save data utility's title
 #   install    bytes the converted game needs on the memory stick (checked before converting)
-#   markers    byte strings found only in this game's script.rpyc (all must be present)
+#   markers    byte strings found only in this game's script.rpyc (all must be present; a script that matches no
+#              profile is another game, which the converter refuses)
 #   required   files a usable copy must have, relative to its game/ folder
 #   logo       title-screen logo used for the XMB icon
 #   xmb_bg     title-screen art for the XMB background and icon (the Re-Up also ships the first game's main_menu.png)
 #   icon_crop  part of xmb_bg for the icon (1920x1080 coordinates, 144:80); with it, no logo is pasted on (the art
 #              has the logo painted in)
 #   disc_id    PARAM.SFO DISC_ID: emulators key save states and per-game settings on it, so each game has its own
-COMMON_REQUIRED = ["script.rpyc", "screens.rpyc", "images", "audio", "gui/main_menu.png", "opening.webm",
-                   "handwriting2.ttf", "FUTURA.TTF"]
+COMMON_REQUIRED = ["script.rpyc", "screens.rpyc", "images", "audio", "opening.webm", "gui/ClassOf09logo.png",
+                   "gui/ending_tracker", "NewMessageSequence", "handwriting2.ttf", "FUTURA.TTF", "HELVETICA_LT_NARROW.TTF",
+                   "HELVETICA_EXTRA_COMPRESSED.TTF", "18869_HELVETICABLK.TTF", "texting2007.ttf", "joystix monospace.ttf"]
 PROFILES = [
-    {   # checked first: its markers are absent from the first game
+    {
+        "key": "flip", "id": "CLASSOF09FS", "title": "Class of ’09: The Flip Side", "short": "Class of '09: The Flip Side",
+        "install": 260_000_000,
+        "markers": [b"scene_S0001A", b"seen_last_video_message"],
+        "required": COMMON_REQUIRED + ["gui/menu 2/menu_bg.png", "gui/menu 2/newgame2.png", "SparkleSequence"],
+        "logo": "gui/ClassOf09logo.png", "xmb_bg": "gui/menu 2/menu_bg.png", "icon_crop": None,
+        "disc_id": "CLS09FS01",
+    },
+    {
         "key": "reup", "id": "CLASSOF09RU", "title": "Class of ’09: The Re-Up", "short": "Class of '09: The Re-Up",
         "install": 300_000_000,
         "markers": [b"search_engine_screen", b"jump_start_label"],
-        "required": COMMON_REQUIRED + ["gui/ClassOf09logo.png", "gui/menu 2/menu_bg.png", "gui/menu 2/hover_bar.png",
-                                       "HELVETICA_LT_NARROW.TTF"],
+        "required": COMMON_REQUIRED + ["gui/main_menu.png", "gui/menu 2/menu_bg.png", "gui/menu 2/hover_bar.png",
+                                       "laptopsearch"],
         "logo": "gui/ClassOf09logo.png", "xmb_bg": "gui/menu 2/menu_bg.png", "icon_crop": (984, 130, 1920, 650),
         "disc_id": "CLS09RU01",
     },
     {
         "key": "c09", "id": "CLASSOF09", "title": "Class of ’09", "short": "Class of '09",
         "install": 260_000_000,
-        "markers": [],
-        "required": COMMON_REQUIRED + ["gui/ClassOf09logo.png"],
+        "markers": [b"end_0039"],
+        "required": COMMON_REQUIRED + ["gui/main_menu.png"],
         "logo": "gui/ClassOf09logo.png", "xmb_bg": "gui/main_menu.png", "icon_crop": None,
         "disc_id": "UCJS10041",
     },
@@ -62,12 +72,12 @@ def script_bytes(game):
 
 
 def detect(game):
-    """The profile for a game/ folder (one with script.rpyc)."""
+    """The profile for a game/ folder (one with script.rpyc), or None for a game the converter doesn't know."""
     data = script_bytes(game)
     for p in PROFILES:
         if all(m in data for m in p["markers"]):
             return p
-    return BY_KEY["c09"]
+    return None
 
 
 # ---------------------------------------------------------------- PARAM.SFO

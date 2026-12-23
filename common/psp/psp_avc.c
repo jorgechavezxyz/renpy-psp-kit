@@ -72,9 +72,14 @@ static SceInt32 rb_fill(ScePVoid data, SceInt32 packets, ScePVoid param) {
     return n > 0 ? n / PACK : 0;
 }
 
-static void feed(AvcStream *s) {
+/* read up to `most` packs (2 KB each). Filling the whole ring buffer (1 MB) in one go cost a dropped frame at every loop
+ * of the title video; a few packs more than a frame uses fill it within a second or so */
+#define FEED_FRAME 16
+#define FEED_START 64
+static void feed(AvcStream *s, int most) {
     if (s->eof) return;
     int avail = sceMpegRingbufferAvailableSize(&s->rb);
+    if (avail > most) avail = most;
     if (avail > 0) {
         TR("  put %d\n", avail);
         int r = sceMpegRingbufferPut(&s->rb, avail, avail);
@@ -142,7 +147,7 @@ AvcStream *avc_open(const char *path) {
     snprintf(s->path, sizeof s->path, "%s", path);
     s->fd = sceIoOpen(path, PSP_O_RDONLY, 0);
     if (s->fd < 0 || setup(s) != 0) { avc_log("avc open %s failed\n", path); avc_close(s); return NULL; }
-    feed(s);
+    feed(s, FEED_START);
     return s;
 }
 
@@ -168,14 +173,14 @@ int avc_next(AvcStream *s, void *buf, const uint32_t **frame) {
             }
             return 0;
         }
-        feed(s);
+        feed(s, FEED_FRAME);
         SceInt32 attr = 0;
         TR("  getau %d\n", s->frames);
         int r = sceMpegGetAvcAu(&s->mpeg, s->vs, &s->au, &attr);
         TR("  getau -> %08x size %u\n", r, (unsigned)s->au.iAuSize);
         if (r < 0) {
             if ((unsigned)r == ERR_NO_DATA && s->eof) { s->drained = 1; continue; }
-            if ((unsigned)r == ERR_NO_DATA) { feed(s); continue; }
+            if ((unsigned)r == ERR_NO_DATA) { feed(s, FEED_START); continue; }
             avc_log("avc getau %08x\n", r); return -1;
         }
         SceInt32 done = 0;
@@ -221,7 +226,7 @@ int avc_resume(AvcStream *s, int frame) {
     s->pack_no = pack;
     s->ngop = g; /* later GOP starts are re-recorded as they are read again */
     s->eof = s->drained = s->flushed = 0;
-    feed(s);
+    feed(s, FEED_START);
     avc_log("avc resume %s at frame %d (gop %d, pack %d)\n", s->path, g * GOP_FRAMES, g, pack);
     return g * GOP_FRAMES;
 }
@@ -232,11 +237,11 @@ int avc_rewind(AvcStream *s) {
     sceIoLseek32(s->fd, s->offset, PSP_SEEK_SET);
     s->eof = s->drained = s->flushed = 0;
     s->pack_no = 0;
-    if (sceMpegFlushAllStream(&s->mpeg) >= 0 && sceMpegInitAu(&s->mpeg, s->es, &s->au) >= 0) { feed(s); return 0; }
+    if (sceMpegFlushAllStream(&s->mpeg) >= 0 && sceMpegInitAu(&s->mpeg, s->es, &s->au) >= 0) { feed(s, FEED_START); return 0; }
     avc_log("avc flush rewind failed, rebuilding\n");
     teardown(s);
     if (setup(s) != 0) return -1;
-    feed(s);
+    feed(s, FEED_START);
     return 0;
 }
 

@@ -278,3 +278,21 @@ Handoff rule: each workstream finishes by writing its outputs in the data-contra
 - Asset audit of both games: 0 missing files, all scene textures at the size they are drawn, every PMF 480x272 Main@2.1.
 - Tested for v1.4: desktop scenetest and jumptest on both games; PPSSPP idle title, sleep mid-scene, on the title and in an
   ending movie, damaged saves. **Not tested on a real PSP:** v1.4 as a whole, and The Re-Up's title fix in particular.
+
+## The Flip Side and two audit rounds (after v1.4, 2026-12)
+- **The Flip Side**: third profile. 106 labels, 9 menus, 5 endings, 3,475 lines, 203 MB. Rotating openings, free-standing title
+  buttons with sparkles, widened flip phones, three secret videos and a closing message. An unknown game is now refused.
+- **Scene openings were missing in all three games**, v1.4 included: the extractor set the scene clock to 0 where
+  the voice starts. First lines move by 1 to 7.4 s in 89 of 106, 127 of 162 and 55 of 177 scenes. Needs a new conversion.
+- Also in the extractor: chained movements (41 in 32 scenes), ambience for loaded saves, a scene without `scene`, positions
+  in pixels, the easein curve, cross-faded smoke without flicker.
+- Checked against Ren'Py 7.5: object positions, ambience and voice position in every scene of all three games; pictures for The
+  Flip Side every 3 s. All cutscenes match in length and picture.
+- Player: volatile memory lock for sleep, two tries before videos are turned off, 3 s of retries for a slow card, time stamps
+  that never go back, a notice when saving fails, console clock and confirm button, fade out of the old scene.
+- Title screens and menus: see docs/04, "Input and menus". Backlog from a choice, pages in lists, own save slot preselected.
+- Assets: mono room sounds level-matched (81 files, -0.4/-0.5 dB against the PC like the voices), files written under a
+  temporary name first.
+- Speed: the heaviest scene draws about 4 screens per frame and holds ~60 fps in PPSSPP; memory peak 9.4 of 19 MB.
+- Tests on the final build: scenes 176/162/106 on desktop and PPSSPP, jumps 176/161/105, audit 0 problems, several thousand
+  random presses with sanitizers without a report, sleep/wake and saving in PPSSPP. **Not tested on a real PSP.**

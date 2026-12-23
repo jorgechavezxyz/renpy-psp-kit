@@ -56,6 +56,21 @@ See [hardware video](05-psp-video.md). Reuse `common/tools/pmfmux.py` and `commo
   from `start` (report unreachable labels).
 - Class of '09: 177 labels, 50 menus, 15 endings, 2524 lines, 1828 sprite instances, 0 unsupported features.
   The Re-Up: 162 labels, 30 menus, 7 endings, 5543 lines, 485 images, 0 problems.
+  The Flip Side: 106 labels, 9 menus, 5 endings, 3475 lines, 0 problems.
+- **"0 problems" does not mean "right".** The extractor can understand every statement and still get the time wrong. For
+  two releases every scene lost its opening, with 0 problems reported. Compare whole scenes with Ren'Py
+  ([testing](06-testing.md#3-reference-frames-does-it-look-like-the-original)), from their first second.
+
+### Mistakes that were easy to make
+| Script | Wrong | Right |
+|---|---|---|
+| `show black with Pause(1.3)`, a few more shots, then the call that starts the voice | Scene clock back to 0 where the voice starts: everything before it was squeezed out (1 to 7 s per scene, 271 scenes) | The clock starts at the label; the voice starts wherever the clock is by then |
+| `linear 1.8 a` then `linear 1.4 b` | The second movement's start key replaced the first one's end key: the first stood still, then jumped (41 movements) | Keep the end key; add a step only if the values differ |
+| A label without `scene` | Starts empty, so characters stand on black | It keeps the picture the label before it left |
+| `xpos 960` | Read as a fraction | An integer is pixels, a float is a fraction. Both ends of a movement use the target's kind |
+| `easein` | Cubic curve | `cos((1 - f) * pi / 2)`, the same as `sin(f * pi / 2)` |
+| `play ambient` in an earlier label | A loaded save starts in silence | Follow it through the scene graph and store what is already playing (`AMBIN`) |
+| `audio/ambience/x.mp3` for `audio/Ambience/X.mp3` | File not found on a case-sensitive disk | Ren'Py ignores case, so the converter has to as well |
 
 ## Step 6. Full assets
 - Images: Lanczos downscale; crop to the visible box (`crop.txt` keeps offsets). Cap at 512 px per side (the PSP
@@ -74,14 +89,17 @@ quality touches (backlog, skip seen text, text size, text box opacity, resume pr
 pause menu).
 
 ## Step 8. QA loop
-- Desktop: `--scenetest` (load every scene and track the memory peak), `--jumptest` (each scene ends where it should),
+- Desktop: `input_fuzz.py` with a sanitizer build, `--scenetest` (load every scene and track the memory peak), `--jumptest` (each scene ends where it should),
   `--script` UI tours with screenshots, ASan/UBSan builds, clang analyzer.
-- PPSSPP: the same via `scenetest` / `inputscript.txt` files next to the EBOOT.
+- PPSSPP: `common/qa/ppsspp_test.py`, or by hand via `scenetest` / `inputscript.txt` files next to the EBOOT.
 - `common/tools/audit_install.py` on the converter's output: missing files, broken targets, oversized textures.
 - **Leave it running.** Let the title screen, a menu and a pause screen each sit for several minutes and check the frame
   rate in the log. The Re-Up's worst bug (a crash) only showed up after its title video had looped once.
 - Audit rounds: after each feature batch, read the code for bugs. Three rounds on Class of '09 each found real
   issues (division by zero on a bad MP3, a stuck stream read, autosave inside endings, preloader racing sleep).
+  Two more rounds on all three games found the lost scene openings, sleep that didn't really wait, and videos that turned
+  themselves off for good. Those had survived every load test, because each scene did load.
+- When a bug is found, ask what check would have caught it and add that check to the tools.
 
 ## Step 9. Real hardware
 Things PPSSPP did **not** catch, in the order they bit us:
@@ -130,6 +148,23 @@ The Re-Up reused the first game's extractor, asset pipeline, player and converte
 | `hide X with Dissolve(d)` | An alpha track from the current value to 0 |
 | Title screen with a looping movie background | Hardware video behind the menu. See the loop warning in [hardware video](05-psp-video.md#looping-videos) |
 | 5500x3000 logo with wide margins | Converted at the size it is shown, not cropped like the first game's |
+
+---
+
+### The third game, The Flip Side
+`--baseline` listed four small things. The extractor needed little; the work was in what the survey can't see:
+
+| What The Flip Side needed | How it was done |
+|---|---|
+| Five openings that rotate with each new game | `NEXT alt A,B,C,D,E`: any number of labels; `persist.txt` keeps the index |
+| Buttons spread over the title screen instead of a list | A table of where up, down, left and right lead from each button. See [input](04-psp-findings.md#input-and-menus) |
+| Narrow upright flip-phone screens with small text | The phone is stretched only in columns without buttons or logo, so its screen gets wider and the rest keeps its shape |
+| 60-frame sparkle around the selected button | Every second frame, 15 to a sheet: 2 MB instead of 8 |
+| Full-screen pictures that are almost opaque (alpha 249 to 254) | Flattened on black and stored as 16-bit: half the memory |
+| Secret videos that unlock with the 2nd, 4th and 5th ending | Rows in the endings list, worked out from the number of endings |
+
+**The old converter took the new game for the first one**, because "none of the other markers" meant "the first game". Give
+every profile its own marker and refuse a game that matches none.
 
 ---
 

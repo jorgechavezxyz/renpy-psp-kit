@@ -3,7 +3,9 @@
 What we learned porting the Class of '09 games, most costly first. Numbers come from PPSSPP and a real PSP.
 
 **What is proven where:** the first game's v1.0 was tested on a real PSP, including video and sleep. The later work (system
-save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in PPSSPP and on the desktop only.
+save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in PPSSPP and on the desktop only. So is
+everything marked *(after v1.4)*. A log from a real PSP, first game, v1.1-era build: ~60 fps, and a good wake after about
+seven hours asleep.
 
 ## Hardware vs emulator
 - **PPSSPP is more forgiving than real firmware.** It accepted MPEG-PS files the real sceMpeg rejected
@@ -23,6 +25,9 @@ save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in 
   shared with the Media Engine or DMA to 64 bytes and round its size up. PPSSPP never shows the stale data.
 - **Crash guard pattern:** before trying risky hardware code, write `hwvideo.txt = "trying"`, and set it to `"ok"`
   after it works. If a run finds `"trying"` at startup, the previous run crashed: disable the feature and log why.
+  **One failed run is not proof** *(after v1.4)*. Skipping the logo and then losing power anywhere before a video had played
+  3 s left `"trying"` behind, and videos were off for good. Now the file is removed when an unproven video is closed in
+  order, and it takes two interrupted tries (`trying`, `trying2`, `off`).
 
 ## Rendering (SDL2 on sceGu)
 - **Use BGR565, not RGB565.** SDL's PSP renderer supports BGR565. With RGB565 it silently converts every upload in
@@ -66,6 +71,11 @@ save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in 
 - Check `mpg123_getformat` results: a bad file gave rate 0 and a division by zero.
 - A stream read can return 0 forever on a dead file handle (after sleep). Stop after a few consecutive empty
   reads instead of spinning.
+- **Stereo to mono changes the loudness** *(after v1.4)*. How much depends on how alike the two sides are: room sounds came
+  out 2 dB softer to 2.6 dB louder than on the PC. Measure each file before and after (ffmpeg `volumedetect`) and make up the
+  difference, limited by the peak. Don't use a limiter: it adds a delay at the loop point.
+- A voice stream whose file did not open must not count as playing: zero channels is a division by zero, which ends the
+  program on a PSP *(after v1.4)*.
 - After wake, **reopen** audio files and seek to the same sample. Old file handles may be dead.
 
 ## Sleep / wake (power callback)
@@ -79,8 +89,8 @@ save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in 
   59-frame GOPs make that a lookup).
 - **File handles don't survive sleep.** Close them before and reopen them after. The first version reopened a stream only
   after a read failed, and a reopen tried before the card was back silenced that sound for the rest of the scene.
-- **The callback can wait only a few seconds** (ours waits 3 s). Sleeping with the hardware decoder still set up crashes the
-  console, so nothing on the main thread may block longer than that: cap video decoding per frame, and check the sleep
+- **Park quickly** (see the volatile memory lock below: the callback itself does not make the console wait). Sleeping with the hardware decoder still set up crashes the
+  console, so nothing on the main thread may block for seconds: cap video decoding per frame, and check the sleep
   request inside every decode loop *(v1.4)*.
 - Handle `PSP_POWER_CB_STANDBY` like `PSP_POWER_CB_SUSPENDING` *(v1.4)*: holding the power switch turns the console off, and
   progress is lost unless you autosave there too.
@@ -90,6 +100,40 @@ save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in 
   which is the crash you were trying to avoid. (Rejected by design, not tried.)
 - The first two hardware sleep tests failed (black screen, then a frozen game). Both were I/O and decoder state used
   across sleep. Test with sleep during a normal scene, during a cutscene, during a scene load, and **on the title screen**.
+
+- **A running power callback does not hold sleep back** *(after v1.4)*. v1.4 and earlier assumed it does. In uofw's
+  reversed `power.prx`, the console waits for busy drivers, power locks, the **volatile memory lock** and callbacks that have
+  not *started* yet. Once yours runs, the console can freeze about 10 ms later with files and decoder still open. So take
+  `sceKernelVolatileMemTryLock` at the start and hold it; when sleep is announced, park everything, then unlock. Let go of
+  it while the save data utility runs, which needs that memory, and at exit. Set a limit (ours is 10 s) so a stuck game can
+  still sleep. This comes from reading code and recorded hardware tests; PPSSPP can't show it either way.
+- **Read again before giving up** *(after v1.4)*. A card that is slow after wake made the next scene "missing" and dropped
+  the player to the title screen. A timeline that can't be read is now tried again for 3 s, and the menus' texts are read
+  once at the start, so a choice never needs the card.
+
+## Input and menus
+*(after v1.4)*
+- **Taps get lost on slow frames** if you only look at the pad once per frame. `sceCtrlReadLatch` reports what was pressed
+  since the last call. Ignore it after a long gap (we use 0.4 s), or a press made during a load fires afterwards.
+- **The analog stick needs hysteresis.** With one threshold it flickers at the edge, and diagonals press two directions.
+  Start a direction above 88 (of 128), keep it above 56, one axis at a time, and change axis only when the other is clearly
+  larger (24).
+- **Know which presses are auto-repeat.** Menus wrap around on a new press and stop at the end when the button is held.
+- **Lay out d-pad moves by what is on the screen**, not by the order in the code. For a scattered title screen write a table
+  (button x direction) and test each entry. Every item must be reachable, including the ones that appear later.
+- **A selected item has to look selected on a 4.3-inch screen.** The original's hover effect was too faint for the phone
+  icon: it is now larger, on a dark plate with a bright border.
+- **Preselect what comes next:** Continue when there is a save, the phone after a new ending, this game's own slot in the
+  Save list.
+- **Button prompts need their own background.** An outline was not enough over bright scenes; a dark strip is. Show only
+  what works at that moment (no "Choose" with one option, no "Scroll" on a page that fits).
+- **Confirm button:** ask the console (`sceUtilityGetSystemParamInt`, id 9: 0 = circle, 1 = cross) and swap both the
+  buttons and the prompts.
+
+## Clock
+- **Daylight saving is wrong in the SDK's C library** *(after v1.4)*. It hands the console's setting to newlib as a rule
+  with US dates, so `localtime` is an hour off elsewhere and in winter. Compute local time from the console's own time zone
+  and daylight saving settings, and follow its 12/24-hour setting.
 
 ## Exit
 - Exiting with sceMpeg modules still loaded **crashed** the PSP (power-off). Call `sceMpegFinish` and unload the
@@ -129,6 +173,12 @@ save data, `data.pak`, and all v1.4 changes marked *(v1.4)* below) is tested in 
 - **The Saved Data Utility and the hardware decoder can't run at the same time.** A copy that is due waits until the video
   closes, and a title screen with a looping video never closes it. Let the pending copy finish before opening that video
   *(v1.4)*.
+- **Time stamps must never go back** *(after v1.4)*. After a flat battery the PSP's clock starts years earlier. New saves then
+  look older than the system save data copy, which replaces them at the next start. Stamp with `max(now, last + 1)`.
+- **Say when saving fails** *(after v1.4)*. A full or locked card made automatic saves fail without a word.
+- Check what you read back: ids that this game doesn't have, damaged lines and scenes that no longer exist must not count
+  as progress *(after v1.4)*.
+- Lists of saves are read while the background thread may be writing one: wait for it *(after v1.4)*.
 - Bound every buffer a save is built in, and append with a checked length: the list of endings and flags grows with each
   game *(v1.4)*.
 - Sync the device the game runs from (`getcwd()`): a PSP Go's internal storage is `ef0:`, not `ms0:`.

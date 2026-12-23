@@ -128,6 +128,8 @@ PATTERNS = {
     "show ... behind": r"^\s*show\s+[^\n]*\sbehind\s+\w+",
     "hide ... with": r"^\s*hide\s+[^\n]*\swith\s+\w+",
     "with (transitions)": r"\bwith\s+\w+",
+    "with Pause(n)": r"\bwith\s+Pause\(",
+    "positions in pixels": r"\b[xy](?:pos|center)\s+[+-]?\d+(?![\d.])",
     "voice statements": r"^\s*voice\s",
     "play music": r"^\s*play\s+music\b",
     "play sound": r"^\s*play\s+sound\b",
@@ -174,6 +176,7 @@ def scan_scripts(work):
     channels = collections.Counter()
     assigns = collections.Counter()  # $ name = value in story files
     called = collections.Counter()   # call screen NAME in story files
+    bare = []                        # story labels that show pictures but have no scene statement
     atl = collections.Counter()
     vars_default = []
     rx = {k: re.compile(v, re.M) for k, v in PATTERNS.items()}
@@ -191,6 +194,9 @@ def scan_scripts(work):
             story["if on persistent.* only"] += len(re.findall(r"^\s*(?:if|elif)\s+[^\n]*persistent\.[^\n]*:\s*$", ssrc, re.M))
             dcalls.update(re.findall(r"^\s*\$\s*([A-Za-z_][\w.]*)\s*\(", src, re.M))
             assigns.update(re.findall(r"^\s*\$\s*([A-Za-z_][\w.]*)\s*[-+]?=(?!=)", src, re.M))
+            parts = re.split(r"^\s*label\s+([\w.]+)[^\n]*:[^\n]*$", ssrc, flags=re.M)
+            bare += [n for n, body in zip(parts[1::2], parts[2::2])
+                     if re.search(r"^\s*show\s+(?!screen)", body, re.M) and not re.search(r"^\s*scene\b", body, re.M)]
             called.update(re.findall(r"^\s*call\s+screen\s+(\w+)", src, re.M))
         per_file[str(f.relative_to(work / "scripts"))] = {"lines": src.count("\n"), **{k: v for k, v in c.items() if v}}
         api.update(re.findall(r"renpy\.(\w+(?:\.\w+)?)\(", src))
@@ -200,7 +206,7 @@ def scan_scripts(work):
         for blk in re.findall(r"(?:^\s*transform\s.*:\s*$|^\s*(?:show|scene)\s.*:\s*$)((?:\n\s{8,}.*)+)", src, re.M):
             for w in ATL_WORDS:
                 atl[w.strip()] += len(re.findall(r"\b" + re.escape(w.strip()) + r"\b", blk))
-    counts.story, counts.dcalls, counts.assigns, counts.called = story, dcalls, assigns, called
+    counts.story, counts.dcalls, counts.assigns, counts.called, counts.bare = story, dcalls, assigns, called, bare
     return counts, per_file, api, imports, channels, atl, vars_default
 
 
@@ -258,6 +264,16 @@ def verdict(c, inv, archives, imports, atl):
         notes.append(f"**Story logic: heavy** ({cond} story conditions, {sc['default (saved state)']} saved "
                      "variables). Plan for a real script interpreter on the PSP (compiled offline from the Ren'Py AST), "
                      "not flattened timelines.")
+    if sc["with Pause(n)"]:
+        notes.append(f"**`with Pause(n)`: {sc['with Pause(n)']}.** Each one takes its time before the next statement. Those before a "
+                     "scene's voice starts are its opening (a fade, an exterior shot): the voice starts later, the scene clock "
+                     "does not go back to 0. Getting this wrong cost all three Class of '09 games their openings.")
+    if sc["positions in pixels"]:
+        notes.append(f"**Positions in pixels: {sc['positions in pixels']}.** Ren'Py reads `xpos 960` as pixels and `xpos 0.5` as a "
+                     "fraction of the screen: the extractor has to keep the two apart.")
+    if c.bare:
+        notes.append(f"**Labels without a `scene` statement: {len(c.bare)}** ({', '.join(f'`{x}`' for x in c.bare[:8])}). They keep "
+                     "the picture of the label before; an extractor that starts every label empty shows black there.")
     top = dc.most_common(6)
     ncalls = sum(dc.values())
     if top and ncalls > 200 and sum(v for k, v in top[:2]) > 0.7 * ncalls:
@@ -299,7 +315,7 @@ def verdict(c, inv, archives, imports, atl):
     total = sum(v["bytes"] for v in inv.values())
     notes.append(f"**Media on disk: {total / 1e9:.2f} GB** (before conversion). Rough PSP size after conversion: "
                  "images shrink ~10-20x (1080p→272p), audio ~2x (re-encoded MP3), video ~3-12x (480x272 H.264). "
-                 "Measured: Class of '09 0.74 GB → 233 MB, The Re-Up 1.14 GB → 265 MB.")
+                 "Measured: Class of '09 0.74 GB → 233 MB, The Re-Up 1.14 GB → 265 MB, The Flip Side 1.06 GB → 203 MB.")
     if inv.get("audio", {}).get("seconds"):
         notes.append(f"Audio runtime: {inv['audio']['seconds'] / 3600:.1f} h; at 96 kbps that's "
                      f"{inv['audio']['seconds'] * 12000 / 1e6:.0f} MB on the stick.")
@@ -325,6 +341,10 @@ def new_since(cur, base):
     out = []
     for group, vals in cur.items():
         old = base.get(group, {})
+        if group == "Script features" and (added := [k for k in vals if k not in old]):
+            out.append(f"- The baseline's survey.json is from an older version of this tool and doesn't know: {', '.join(added)}. "
+                       "Run the survey on that game again.")
+            vals = {k: v for k, v in vals.items() if k in old}
         new = [f"{k} ({v})" for k, v in sorted(vals.items(), key=lambda x: -x[1]) if v and not old.get(k)]
         if new:
             out.append(f"- **{group}:** {', '.join(new)}")

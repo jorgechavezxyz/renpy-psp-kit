@@ -3,7 +3,7 @@
 Everything Ren'Py-specific is resolved here, offline. The runtime only interpolates numbers.
 
 Timing model (from the game's own speak/setWait/seekvoice helpers):
-  * setVoiceTrack(x) starts the scene's vo track at t=0; scene clock == vo clock.
+  * The scene clock starts at the label; setVoiceTrack(x) starts the scene's vo track wherever the clock is by then.
   * Statements are instantaneous except: `with Pause(n)` (t += n), `$ renpy.pause(n)` (t += n),
     and each `$ setWait(b, e)` + `$ speak(C, text)` pair, which shows a line from b to e (t = e afterwards;
     the game re-seeks the voice to b if it drifted > 0.5 s, so b is authoritative).
@@ -15,6 +15,7 @@ Output (build/story/):
   report.txt             validation results and anything unsupported
 """
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -195,9 +196,18 @@ def apply_fades(sc):
             ks["alpha"] = [k for k in ks["alpha"] if k[0] <= t] + [(t, v, after[0][2] if after else "S"), (t + d, 0.0, "L")]
 
 
+def cut_keys(ks, t0, t1):
+    """The keys that decide the values between t0 and t1."""
+    i = max([k for k, key in enumerate(ks) if key[0] <= t0], default=0)
+    j = next((k for k, key in enumerate(ks) if key[0] >= t1), len(ks) - 1)
+    return ks[i:max(i, j) + 1]
+
+
 def expand_flipbooks(sc, imgs, end):
     """A shown flipbook becomes one object per frame shown: each appears over the one before (fading in for its
-    duration when the flipbook is cross-faded) and goes once the next one is fully in."""
+    duration when the flipbook is cross-faded) and goes once the next one is fully in. The one before fades out
+    meanwhile, along the curve that keeps the two together as dense as one alone: left at full strength under the new
+    frame, see-through smoke thickened over each step and dropped back at its end, a flicker four times a second."""
     out = []
     for o in sc.objs:
         fb = imgs.get(o["img"], {})
@@ -217,9 +227,14 @@ def expand_flipbooks(sc, imgs, end):
             # the last frame: the flipbook's own end, or the next frame could not finish fading in before `stop`
             last = (not fb["repeat"] and j == len(frames) - 1) or t + d + (nd if fade else 0) > stop + 1e-6
             hide = t1 if last else min(t + d + (nd if fade else 0), stop)
-            ks = {p: list(v) for p, v in keys.items()}
-            if fade and j > 0:
-                ks["alpha"] = [(t, 0.0, "S"), (min(t + d, hide), a, "L")]
+            # a smoke scene has 400-600 of these: only the keys each needs (the player's defaults cover the rest)
+            ks = {p: v if len(v) == 1 else cut_keys(v, t, hide) for p, v in keys.items()
+                  if p not in ("zoom", "xzoom", "yzoom", "rotate") or any(kv != DEFAULT[p] for _, kv, _ in v)}
+            if fade:
+                ks["alpha"] = [(t, 0.0, "S"), (min(t + d, hide), a, "L")] if j > 0 else [(t, a, "S"), (min(t + d, hide), a, "S")]
+                if not last:
+                    dens = 0.75 * a  # how opaque the frames are where there is smoke
+                    ks["alpha"] += [(t + d + nd * f, a * (1 - f) / (1 - dens * f), "L") for f in (0.5, 0.8, 1.0)]
             fo = {"img": f, "layer": o["layer"], "z": o["z"], "t_show": t, "t_hide": hide if hide < t1 or o["t_hide"] is not None else None,
                   "track": _Keys(ks)}
             if "fade_out" in o and last:
@@ -233,6 +248,19 @@ def expand_flipbooks(sc, imgs, end):
 
 
 # ---------------------------------------------------------------- ATL evaluation
+class Px(float):
+    """A position given as an integer: Ren'Py takes those as pixels, and floats as a fraction of the screen."""
+
+
+def position(tok):
+    return Px(tok) if re.fullmatch(r"[+-]?\d+", tok) else float(tok)
+
+
+def as_fraction(p, v):
+    """What the timeline stores: positions as a fraction of the screen."""
+    return v / (SCREEN_W if p[0] == "x" else SCREEN_H) if isinstance(v, Px) else v
+
+
 class Track:
     """Per-property keyframes for one shown image instance. Keys: (t, value, interp) where interp
     describes how we arrive at this key from the previous one: 'S' step, 'L' linear, 'E' easein."""
@@ -252,8 +280,8 @@ class Track:
                     return pv
                 f = (t - pt) / (kt - pt) if kt > pt else 1.0
                 if ki == "E":
-                    f = 1 - (1 - f) ** 3  # Ren'Py easein: cubic ease-out curve
-                return pv + (kv - pv) * f
+                    f = math.cos((1 - f) * math.pi / 2)  # Ren'Py easein
+                return type(kv)(pv + (kv - pv) * f)
         return v
 
     def state_at(self, t):
@@ -265,7 +293,12 @@ class Track:
         while len(ks) > 1 and ks[-1][0] > t:
             ks.pop()
         if ks[-1][0] == t and interp == "S":
-            ks[-1] = (t, v, "S")
+            if ks[-1][2] == "S":
+                ks[-1] = (t, v, "S")
+            elif ks[-1][1] != v or type(ks[-1][1]) is not type(v):
+                ks.append((t, v, "S"))  # a movement ends here and the next one starts elsewhere
+            # else: it starts where the last one ended. Replacing that key made the last one a jump: of two `linear`
+            # in a row the first stood still for its whole time and then skipped to its end
         else:
             ks.append((t, v, interp))
 
@@ -282,12 +315,17 @@ def prop_assignments(tokens, transforms):
             out[axis + "pos"] = v
             out[axis + "anchor"] = v
             i += 2
-        elif tok in ("xpos", "ypos", "xanchor", "yanchor", "zoom", "xzoom", "yzoom", "alpha", "rotate"):
+        elif tok in ("xpos", "ypos"):
+            out[tok] = position(tokens[i + 1])
+            i += 2
+        elif tok in ("xanchor", "yanchor", "zoom", "xzoom", "yzoom", "alpha", "rotate"):
             out[tok] = float(tokens[i + 1])
+            if tok.endswith("anchor") and out[tok] and isinstance(position(tokens[i + 1]), Px):
+                warn(f"anchor in pixels not supported: {' '.join(tokens)}")
             i += 2
         elif tok in ("xcenter", "ycenter"):  # position of the image's centre: pos v with anchor 0.5
             axis = tok[0]
-            out[axis + "pos"] = float(tokens[i + 1])
+            out[axis + "pos"] = position(tokens[i + 1])
             out[axis + "anchor"] = 0.5
             i += 2
         elif tok == "truecenter":
@@ -341,12 +379,15 @@ def run_atl(lines, track, t0, transforms, cur):
             if head in ("ease", "easeout"):
                 warn(f"{head} approximated as easein")
             for p, v in target.items():
-                track.add(p, t, cur[p], "S")
+                track.add(p, t, type(v)(cur[p]), "S")  # Ren'Py reads both ends as the target's kind (pixels or fraction)
                 track.add(p, t + d, v, interp)
                 cur[p] = v
             t += d
         elif head == "pause":
             t += float(toks[1])
+            for p, v in prop_assignments(toks[2:], transforms).items():  # `pause 0.3 alpha 0`: waits, then jumps there
+                track.add(p, t, v, "S")
+                cur[p] = v
         elif re.fullmatch(r"[0-9.]+", head):
             t += float(head)
         elif head in ("block", "repeat", "choice", "on", "function"):
@@ -371,6 +412,7 @@ class Scene:
         self.sub_cs = []  # per line: the Re-Up's `csbox` (True: bare yellow caption, no text box); None = as on entry
         self.cs = None    # csbox as this label leaves it (None: never set here)
         self.amb = []
+        self.amb_in = None  # what the scenes before leave playing (resolve_ambience)
         self.next = None
         self.ending = None
         self.events = []  # misc (screens, movies)
@@ -440,8 +482,28 @@ def do_show(sc, name, layer, atl, transforms, imgs, t, behind=None):
     obj = {"img": name, "layer": layer, "z": z, "t_show": t, "t_hide": None, "track": Track(t, state)}
     if atl:
         run_atl(atl, obj["track"], t, transforms, dict(state))
+    elif old is not None:  # `show nicole angry` mid-walk: the new image takes over the running animation
+        for p, ks in old["track"].keys.items():
+            obj["track"].keys[p] += [k for k in ks if k[0] > t]
     sc.objs.append(obj)
     sc.showing[(layer, tag)] = obj
+
+
+def keep_background(sc, body, scenes, menus):
+    """A jump clears nothing: a label that shows its characters without any `scene` statement plays in the picture the
+    label before left (scene_0013 of the first game, in the school hall; it had them on black). Labels that open with a
+    fade to black cover that picture and bring their own."""
+    first = next((l.strip() for l in body if l.strip().startswith(("show ", "scene")) and "show screen" not in l), "")
+    if any(re.match(r"\s*scene\b", l) for l in body) or not first or "onlayer" in first or first.startswith("show black"):
+        return
+    before = next((p for p in scenes.values() if sc.label in successors(p, menus)), None)
+    for o in sorted(before.showing.values() if before else [], key=lambda o: o["z"]):
+        if o["layer"] == "master":
+            sc.z += 1
+            kept = {"img": o["img"], "layer": "master", "z": sc.z, "t_show": 0.0, "t_hide": None,
+                    "track": Track(0.0, o["track"].state_at(1e9))}
+            sc.objs.append(kept)
+            sc.showing[("master", image_tag(o["img"]))] = kept
 
 
 def do_hide(sc, name, layer, t):
@@ -493,6 +555,8 @@ def convert():
             if sc and sc.next is None:
                 sc.next = ("jump", label)  # fall-through
             sc = Scene(label)
+            nxt = next((k for k in range(i + 1, len(lines)) if lines[k].startswith("label ")), len(lines))
+            keep_background(sc, lines[i + 1:nxt], scenes, menus)
             scenes[label] = sc
             order.append(label)
             i += 1
@@ -575,11 +639,14 @@ def convert():
             m = re.match(r'setVoiceTrack\("([^"]+)"\)', code)
             if m:
                 sc.vo = m.group(1)
-                sc.t = 0.0
-                # Ren'Py starts audio slightly after the statement; vo position = t - latency until the first re-seek.
-                sc.vo_off = -VO_LATENCY
-                if VO_LATENCY > 0:
-                    sc.seeks.append((VO_LATENCY, 0.0))  # runtime: start the voice track at t = latency
+                # Not the start of the scene: most labels first fade to black, and many show a place or a date for a few
+                # seconds (`show ... with Pause(2.9)`), before their voice starts. Setting the clock back to 0 here dropped
+                # those pictures and laid the fades over the scene itself.
+                # Ren'Py starts audio slightly after the statement; vo position = t - start until the first re-seek.
+                vo_start = sc.t + VO_LATENCY
+                sc.vo_off = -vo_start
+                if vo_start > 0:
+                    sc.seeks.append((vo_start, 0.0))  # runtime: start the voice track then
                 i += 1
                 continue
             m = re.match(r"setWait\(([0-9.]+),\s*([0-9.]+)\)", code)
@@ -600,9 +667,11 @@ def convert():
                 pos = sc.t + sc.vo_off
                 sc.drift = pos - b
                 if abs(pos - b) >= 0.5:
+                    while sc.seeks and sc.seeks[-1][0] >= sc.t:  # the start planned above has not come yet: this replaces it
+                        sc.seeks.pop()
                     sc.seeks.append((sc.t, b))
                     sc.vo_off = b - sc.t
-                text = m.group(2).replace('\\"', '"')
+                text = re.sub(r"""\\(["'])""", r"\1", m.group(2))  # \" and \' (\n stays as written: the player reads it)
                 t0 = sc.t
                 sc.t += max(wait, 0.0)  # {p=wait}{nw}; a negative pause ends immediately
                 sc.subs.append((t0, sc.t, chars.get(m.group(1), m.group(1)), text))
@@ -610,11 +679,13 @@ def convert():
                 pending = None
                 i += 1
                 continue
-            # the Re-Up's opening: alternates between two first scenes on each new game (persistent.start_label_jump,
-            # "scene_0002B" first). Written as NEXT alt A,B: the player keeps the turn in its own persistent data.
-            m = re.match(r'renpy\.jump\(jump_start_label\(\s*"(\w+)"\s*,\s*"(\w+)"\s*\)\)$', code)
+            # the opening rotates through several first scenes, one per new game (persistent.start_label_jump): the
+            # Re-Up's two, passed as ("A", "B"), The Flip Side's five, as (["A", ...]). Written as NEXT alt A,B,...: the
+            # player keeps the turn in its own persistent data (the Re-Up starts with the second, The Flip Side with the
+            # first: `persistent.start_label_jump`'s first value).
+            m = re.match(r'renpy\.jump\(jump_start_label\(\s*\[?((?:\s*"\w+"\s*,?)+)\]?\s*\)\)$', code)
             if m:
-                sc.next = ("alt", f"{m.group(1)},{m.group(2)}")
+                sc.next = ("alt", ",".join(re.findall(r'"(\w+)"', m.group(1))))
                 i += 1
                 continue
             # the Re-Up's endings: `$ renpy.movie_cutscene("cs0074.webm")` plays a movie full screen and waits for it
@@ -642,6 +713,16 @@ def convert():
             m = re.match(r"renpy\.pause\(([0-9.]+)", code)
             if m:
                 sc.t += float(m.group(1))
+                i += 1
+                continue
+            # The Flip Side's secret videos pause the menu music around a movie; the player has stopped it by then
+            if re.match(r"renpy\.music\.set_pause\((True|False)\)$", code):
+                i += 1
+                continue
+            # an ending reached in a label not named after it (The Flip Side's scene_S0098, "end_0098")
+            m = re.match(r'persistent\.endings\.append\(\s*"end_(\w+)"\s*\)$', code)
+            if m:
+                sc.ending = m.group(1)
                 i += 1
                 continue
             if code.startswith(("quick_menu", "_game_menu_screen", "persistent.", "renpy.movie_cutscene", "config.")):
@@ -689,7 +770,7 @@ def convert():
         if head in ("if", "window", "pause", "with"):
             if head == "pause":
                 if len(toks) > 1:
-                    sc.t += float(toks[1])
+                    sc.t += float(toks[1].strip("()"))  # also `pause (2.3)`
                 else:
                     warn(f"{sc.label}: bare 'pause' (waits for a click in Ren'Py) at t={sc.t:.2f}, ignored")
             elif head == "with":
@@ -716,7 +797,9 @@ def write_tl(sc, imgs, path):
       SUB <t0> <t1> <who> | <text with \\n for newlines>
       AMB <t> play <file> <fadein>  |  AMB <t> stop - <fadeout>
       EVT <t> <movie|screen|hide_screen> <arg>
+      AMBIN <file>               the ambience still playing from the scene before, for a game loaded in this one
       VOSEEK <t> <vo position>   restart the voice track at this position (the game's drift correction)
+      END <id>                   this scene is ending <id> (only when its label isn't end_<id>)
       NEXT <menu|jump|return> <target>
     """
     end = max([s[1] for s in sc.subs] + [sc.t])
@@ -740,15 +823,19 @@ def write_tl(sc, imgs, path):
             if p in SPARSE and all(kv == DEFAULT[p] for _, kv, _ in ks):
                 continue
             for kt, kv, ki in ks:
-                out.append(f"KEY {oid} {p} {fmt(kt)} {fmt(kv)} {ki}")
+                out.append(f"KEY {oid} {p} {fmt(kt)} {fmt(as_fraction(p, kv))} {ki}")
     for (b, e, who, text), cs in zip(sc.subs, sc.sub_cs):
         out.append(f"{'SUBC' if cs else 'SUB'} {fmt(b)} {fmt(e)} {who.replace(' ', '_')} | {text}")
     for t, op, f, fade in sc.amb:
         out.append(f"AMB {fmt(t)} {op} {f.replace(' ', '%20') if op == 'play' else '-'} {fmt(fade)}")
+    if sc.amb_in:
+        out.append(f"AMBIN {sc.amb_in.replace(' ', '%20')}")
     for t, b in sc.seeks:
         out.append(f"VOSEEK {fmt(t)} {fmt(b)}")
     for t, kind, arg in sc.events:
         out.append(f"EVT {fmt(t)} {kind} {arg}")
+    if sc.ending and sc.label != f"end_{sc.ending}":
+        out.append(f"END {sc.ending}")
     kind, tgt = sc.next or ("return", None)
     out.append(f"NEXT {kind} {tgt or '-'}")
     path.write_bytes(("\n".join(out) + "\n").encode("utf-8"))
@@ -767,11 +854,14 @@ def successors(sc, menus):
     return []
 
 
+SECRET = re.compile(r"scene_0999|scene_S099[789]")  # started from the endings phone, not from the story
+
+
 def resolve_csbox(scenes, menus):
     """`csbox` is a global that outlives its label (scene_0024 sets it, scene_0025 clears it a few lines in): a label's
     lines before its own first `csbox =` take the value its predecessor left. `default csbox = False`."""
     entry, todo = {"start": False}, ["start"]
-    entry.update({l: False for l in scenes if l.startswith("end_") or l == "scene_0999"})  # reached from the tracker too
+    entry.update({l: False for l in scenes if l.startswith("end_") or SECRET.fullmatch(l)})  # reached from the tracker too
     todo += [l for l in entry if l != "start"]
     while todo:
         l = todo.pop()
@@ -789,9 +879,27 @@ def resolve_csbox(scenes, menus):
         sc.sub_cs = [entry.get(l, False) if v is None else v for v in sc.sub_cs]
 
 
+def resolve_ambience(scenes, menus):
+    """`play ambient` goes on over the following labels until one stops or replaces it, and Ren'Py's saves restore it. A
+    scene that starts none of its own (77 in the first game) was silent when a save in it was loaded: note what it is
+    entered with. Paths that disagree (one label in the first game: silence or the office) take whatever plays."""
+    todo, seen = [("start", None)], set()
+    while todo:
+        l, amb = todo.pop()
+        if (l, amb) in seen or l not in scenes:
+            continue
+        seen.add((l, amb))
+        sc = scenes[l]
+        sc.amb_in = sc.amb_in or amb
+        if sc.amb:
+            amb = sc.amb[-1][2] if sc.amb[-1][1] == "play" else None
+        todo += [(nx, amb) for nx in successors(sc, menus)]
+
+
 def main(quiet=False):
     scenes, menus, order, imgs, chars, transforms = convert()
     resolve_csbox(scenes, menus)
+    resolve_ambience(scenes, menus)
     (OUT / "tl").mkdir(parents=True, exist_ok=True)
     for label in order:
         write_tl(scenes[label], imgs, OUT / "tl" / f"{label}.tl")
@@ -820,7 +928,7 @@ def main(quiet=False):
         reach.add(l)
         todo += successors(scenes[l], menus)
     unreachable = sorted(labels - reach - {"splashscreen"})
-    endings = sorted(l for l in labels if l.startswith("end_"))
+    endings = sorted(l for l in labels if l.startswith("end_") or scenes[l].ending)
     used_imgs = sorted({o["img"] for sc in scenes.values() for o in sc.objs})
 
     story = {
