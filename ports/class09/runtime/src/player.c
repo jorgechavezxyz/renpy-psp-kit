@@ -21,6 +21,7 @@
 #include <SDL.h>
 #include <mpg123.h>
 #include <stdio.h>
+#include <errno.h>
 #include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,6 @@ static char g_assets[512];
 static char g_profile[16] = "c09", g_game_id[16] = "CLASSOF09", g_title[64] = "Class of '09";
 static int reup; /* profile "reup": Class of '09: The Re-Up */
 static int flip; /* profile "flip": Class of '09: The Flip Side */
-static FILE *g_log;
 #ifdef __PSP__
 /* device the game runs from: "ms0:" on a memory stick, "ef0:" on a PSP Go's internal storage. Syncing "ms0:"
  * there flushes nothing, so the log and the crash guard were lost on every crash. Set from getcwd() in main. */
@@ -92,37 +92,47 @@ static void dev_init(void) {
 static SDL_mutex *log_mx; /* created in main before any other thread starts */
 static void log_lock(void) { if (log_mx) SDL_LockMutex(log_mx); }
 static void log_unlock(void) { if (log_mx) SDL_UnlockMutex(log_mx); }
+/* The PSP: lines collect here and the file is open only while they are written. A real console allows few open files at
+ * once (about 8; PPSSPP does not mind), and each write closes and syncs the file anyway: a crash powers the PSP off
+ * before the memory stick's directory is updated. What cannot be written (asleep, no file to be had) waits. */
+static char log_buf[6144]; static int log_n, log_on;
+static void log_add(const char *fmt, va_list ap) { /* log locked */
+#ifdef __PSP__
+    if (log_n > (int)sizeof log_buf - 512) log_n = 0; /* never written: keep the newest */
+    int k = vsnprintf(log_buf + log_n, sizeof log_buf - (size_t)log_n, fmt, ap);
+    if (k > 0) { log_n += k; if (log_n > (int)sizeof log_buf - 1) log_n = (int)sizeof log_buf - 1; }
+#else
+    vfprintf(stderr, fmt, ap);
+#endif
+}
+static void log_write(void) { /* log locked */
+#ifdef __PSP__
+    if (!log_on || !log_n) return;
+    FILE *f = fopen("player.log", "a"); if (!f) return;
+    int ok = fwrite(log_buf, 1, (size_t)log_n, f) == (size_t)log_n;
+    fclose(f); dev_sync();
+    if (ok) log_n = 0;
+#endif
+}
 static void logf_(const char *fmt, ...) {
     log_lock();
-    va_list ap; va_start(ap, fmt);
-    vfprintf(g_log ? g_log : stderr, fmt, ap);
-    va_end(ap);
-    if (g_log) {
-        fflush(g_log);
-#ifdef __PSP__
-        /* a crash powers the PSP off before the memory stick's directory is updated: close, sync, reopen, so every
-         * line survives (logging is rare, a few lines per scene) */
-        fclose(g_log); dev_sync(); g_log = fopen("player.log", "a");
-#endif
-    }
+    va_list ap; va_start(ap, fmt); log_add(fmt, ap); va_end(ap);
+    log_write();
     log_unlock();
 }
-/* a routine line (the 10 s perf report): stays in the file's buffer until the next logf_ line or the exit. Closing,
- * syncing and reopening the log for it stalled a frame in the middle of play, every 10 seconds */
+/* a routine line (the 10 s perf report): written along with the next logf_ line or at the exit. Writing the file for it
+ * stalled a frame in the middle of play, every 10 seconds */
 static void logq_(const char *fmt, ...) {
     log_lock();
-    va_list ap; va_start(ap, fmt);
-    vfprintf(g_log ? g_log : stderr, fmt, ap);
-    va_end(ap);
+    va_list ap; va_start(ap, fmt); log_add(fmt, ap); va_end(ap);
+#ifdef __PSP__
+    if (log_n > (int)sizeof log_buf - 1024) log_write();
+#endif
     log_unlock();
 }
 static volatile int log_late;
-static void log_flush(void) { /* the background thread, after a scene load */
-    log_lock(); log_late = 0;
-#ifdef __PSP__
-    if (g_log) { fclose(g_log); dev_sync(); g_log = fopen("player.log", "a"); }
-#endif
-    log_unlock();
+static void log_flush(void) { /* the background thread, after a scene load; and before the exit */
+    log_lock(); log_late = 0; log_write(); log_unlock();
 }
 #ifdef __PSP__
 static volatile int pw_req, pw_ack, pw_resumed, pw_timeout; /* PSP sleep handshake, see power_cb */
@@ -135,11 +145,9 @@ static int script_state(void); static int script_sel(void);
 static void (*die_cleanup)(void); /* set in main: releases the Media Engine decoder (exiting with it set up crashes) */
 #endif
 static void die(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt); vfprintf(g_log ? g_log : stderr, fmt, ap); va_end(ap);
-    if (g_log) fflush(g_log);
+    va_list ap; va_start(ap, fmt); log_add(fmt, ap); va_end(ap); /* not locked: whoever holds the log may be stuck */
 #ifdef __PSP__
-    if (g_log) { fclose(g_log); g_log = NULL; }
-    dev_sync();
+    log_write();
     if (die_cleanup) { void (*c)(void) = die_cleanup; die_cleanup = NULL; c(); }
     sceKernelExitGame();
 #endif
@@ -410,11 +418,12 @@ enum { S_VO, S_AMB, S_MOV, S_BGM, S_SFX, NS };
 typedef struct {
     mpg123_handle *mh;
     int channels, loop, active, pending; /* pending: opened, waits for a VOSEEK to start */
+    int open; void *rd;                  /* holds a file open, read through this Rd */
     float gain, target, step;            /* fades (per sample) */
     char path[256]; int reopens;          /* for reopening after a read error (file handles die across PSP sleep) */
     int rate;                             /* 44100, or 22050: upsampled 2x in stream_read */
     Sint16 prev[2], carry[2]; int has_carry; /* upsampler state: last source frame, an output frame left over */
-    const Sint16 *pcm; int pcm_n, pcm_at; /* a short sound played from memory instead (mono, 44100: see sfx_load) */
+    const Sint16 *pcm; int pcm_n, pcm_at, pcm_ch; /* a short sound played from memory instead (44100: see sfx_load) */
 } Stream;
 
 static Stream st[NS];
@@ -450,13 +459,16 @@ static off_t rd_seek(void *h, off_t off, int whence) {
     off_t p = whence == SEEK_SET ? off : whence == SEEK_CUR ? r->pos + off : r->size + off;
     return p < 0 ? -1 : (r->pos = p);
 }
-static void rd_close(void *h) { Rd *r = h; close(r->fd); free(r); }
-static int rd_open(mpg123_handle *mh, const char *path) {
+static int snd_files; /* sound files open now, all threads. See SND_AHEAD */
+static void rd_close(void *h) { Rd *r = h; close(r->fd); free(r); __sync_sub_and_fetch(&snd_files, 1); }
+static int rd_open(mpg123_handle *mh, const char *path, void **rd) {
     Rd *r = malloc(sizeof *r); if (!r) return -1;
     r->pos = r->bstart = 0; r->blen = 0;
     if ((r->fd = open(path, O_RDONLY)) < 0) { free(r); return -1; }
+    __sync_add_and_fetch(&snd_files, 1);
     r->size = lseek(r->fd, 0, SEEK_END);
     if (r->size <= 0) { rd_close(r); return -1; }
+    *rd = r;
     return mpg123_open_handle(mh, r) == MPG123_OK ? 0 : -1; /* from here on mpg123_close calls rd_close */
 }
 
@@ -467,18 +479,19 @@ static int stream_open(Stream *s, const char *path, int loop) {
         mpg123_replace_reader_handle(s->mh, rd_read, rd_seek, rd_close);
     }
     s->pcm = NULL;
-    mpg123_close(s->mh);
+    mpg123_close(s->mh); s->open = 0;
     mpg123_format_none(s->mh);
     mpg123_format(s->mh, RATE, MPG123_MONO | MPG123_STEREO, MPG123_ENC_SIGNED_16);
     mpg123_format(s->mh, RATE / 2, MPG123_MONO | MPG123_STEREO, MPG123_ENC_SIGNED_16);
     s->active = 0; s->pending = 0; s->channels = 0; /* 0 until the file is known to play: see stream_decode */
-    if (rd_open(s->mh, path) != 0) { logf_("mpg123_open %s failed\n", path); mpg123_close(s->mh); return -1; }
+    if (rd_open(s->mh, path, &s->rd) != 0) { logf_("mpg123_open %s failed (errno %d, %d sound files open)\n", path, errno, snd_files); mpg123_close(s->mh); return -1; }
+    s->open = 1;
     if (s->path != path) snprintf(s->path, sizeof s->path, "%s", path);
     s->reopens = 0;
     long rate; int enc;
     if (mpg123_getformat(s->mh, &rate, &s->channels, &enc) != MPG123_OK || s->channels < 1 || s->channels > 2 ||
         (rate != RATE && rate != RATE / 2)) {
-        logf_("mp3 %s: unreadable format\n", path); mpg123_close(s->mh); s->channels = 0; return -1;
+        logf_("mp3 %s: unreadable format\n", path); mpg123_close(s->mh); s->open = 0; s->channels = 0; return -1;
     }
     s->rate = (int)rate; s->has_carry = 0; s->prev[0] = s->prev[1] = 0;
     s->loop = loop; s->active = 1; s->gain = s->target = 1; s->step = 0;
@@ -489,7 +502,10 @@ static int stream_decode(Stream *s, Sint16 *out, int frames) { /* frames at the 
     static Sint16 tmp[4096 * 2];
     int total = 0, empty = 0;
     if (s->pcm) {
-        for (; total < frames && s->pcm_at < s->pcm_n; total++) out[total * 2] = out[total * 2 + 1] = s->pcm[s->pcm_at++];
+        for (; total < frames && s->pcm_at < s->pcm_n; total++, s->pcm_at++) {
+            const Sint16 *p = s->pcm + s->pcm_at * s->pcm_ch;
+            out[total * 2] = p[0]; out[total * 2 + 1] = p[s->pcm_ch - 1];
+        }
         if (s->pcm_at >= s->pcm_n) s->active = 0;
         return total;
     }
@@ -540,12 +556,35 @@ static int stream_read(Stream *s, Sint16 *out, int frames) {
     }
     return total;
 }
-/* seek to a time in seconds (the file's own sample rate) */
-static void stream_seek(Stream *s, double secs) {
+/* Seeking far into an mp3 reads the file up to there (2 MB for a voice line three minutes in: half a second or more on
+ * the PSP, on every resume, load and wake). Our files have a constant bitrate, so the place of a frame can be worked out
+ * to the byte (+-1, the encoder's rounding): look for its header there and tell mpg123. Anything unexpected: the slow way.
+ * (MPG123_FUZZY is as quick, but lands over 70 ms off: the voice would run beside its text.) */
+static int hdr_ok(const unsigned char *h, const unsigned char *first) { return h[0] == first[0] && h[1] == first[1] && ((h[2] ^ first[2]) & 0xfd) == 0; }
+static void seek_hint(mpg123_handle *mh, int fd, off_t sample) {
+    struct mpg123_frameinfo fi; off_t *have, step; size_t fill;
+    if (mpg123_info(mh, &fi) != MPG123_OK || fi.layer != 3 || fi.bitrate <= 0 || fi.rate <= 0) return;
+    int spf = fi.version == MPG123_1_0 ? 1152 : 576;
+    off_t n = sample / spf - 12; /* some frames early: mpg123 decodes a few before the target */
+    if (n < 300 || mpg123_index(mh, &have, &step, &fill) != MPG123_OK || fill < 1) return;
+    off_t start = have[0], at = start + (off_t)((long long)n * (spf / 8) * 1000 * fi.bitrate / fi.rate);
+    unsigned char first[4], b[8]; int off = -1;
+    if (lseek(fd, start, SEEK_SET) < 0 || read(fd, first, 4) != 4 || first[0] != 0xff || (first[1] & 0xe0) != 0xe0) return;
+    if (lseek(fd, at - 2, SEEK_SET) < 0 || read(fd, b, 8) != 8) return;
+    for (int i = 0; i < 5; i++) if (hdr_ok(b + i, first)) { if (off >= 0) return; off = i; }
+    if (off < 0) return;
+    off_t idx[2] = {start, at - 2 + off};
+    mpg123_set_index(mh, idx, n, 2);
+}
+/* to a sample of the file, quickly */
+static void stream_seek_to(Stream *s, off_t pos) {
     if (!s->mh) return;
-    mpg123_seek(s->mh, (off_t)(secs * (s->rate ? s->rate : RATE)), SEEK_SET);
+    if (s->open && s->rd && pos > mpg123_tell(s->mh)) { seek_hint(s->mh, ((Rd *)s->rd)->fd, pos); ((Rd *)s->rd)->blen = 0; } /* (every read of ours seeks first) */
+    mpg123_seek(s->mh, pos, SEEK_SET);
     s->has_carry = 0;
 }
+/* seek to a time in seconds (the file's own sample rate) */
+static void stream_seek(Stream *s, double secs) { stream_seek_to(s, (off_t)(secs * (s->rate ? s->rate : RATE))); }
 
 #ifdef __PSP__
 /* sleep: file handles on the card do not survive it. Every open music/voice/ambience file is closed at its current
@@ -555,9 +594,9 @@ static off_t park_pos[NS]; static int park_on[NS];
 static void streams_park(void) { /* the audio device is closed: no callback is running */
     for (int i = 0; i < NS; i++) {
         Stream *s = &st[i]; park_on[i] = 0;
-        if (!s->mh || s->pcm || !s->path[0] || !(s->active || s->pending)) continue;
+        if (!s->open) continue; /* also one that has ended but starts again later (VOSEEK) */
         park_pos[i] = mpg123_tell(s->mh); park_on[i] = 1;
-        mpg123_close(s->mh);
+        mpg123_close(s->mh); s->open = 0;
     }
 }
 static int streams_unpark(void) { /* returns how many sounds came back; logs any that did not */
@@ -569,7 +608,7 @@ static int streams_unpark(void) { /* returns how many sounds came back; logs any
         int ok = -1;
         for (int k = 0; k < 10 && (ok = stream_open(s, s->path, loop)) != 0; k++) sceKernelDelayThread(100000);
         if (ok != 0) { s->active = s->pending = 0; logf_("wake: %s did not reopen\n", s->path); continue; }
-        if (park_pos[i] > 0) mpg123_seek(s->mh, park_pos[i], SEEK_SET);
+        if (park_pos[i] > 0) stream_seek_to(s, park_pos[i]);
         s->active = act; s->pending = pend; s->gain = g; s->target = tg; s->step = sp; n++;
     }
     return n;
@@ -584,9 +623,7 @@ static int audio_open(void) {
     SDL_PauseAudioDevice(audio_dev, 0);
     return 0;
 }
-static volatile unsigned audio_calls; /* for the post-sleep trace */
 static void audio_cb(void *ud, Uint8 *stream, int len) {
-    audio_calls++;
     (void)ud;
     Uint64 began = SDL_GetPerformanceCounter();
     static Sint16 buf[8192 * 2];
@@ -626,11 +663,25 @@ static void snd_swap(int s) {
     Stream old = st[s]; st[s] = spare; spare = old;
     SDL_UnlockAudioDevice(audio_dev);
     if (spare.mh) mpg123_close(spare.mh); /* no file handle left open: they do not survive sleep */
-    spare.active = spare.pending = 0;
+    spare.active = spare.pending = spare.open = 0;
+}
+/* close the files of sounds that have ended (main thread, every frame). They stayed open until the channel was used
+ * again: at a choice that made 10 open files with the ones opened ahead, more than a PSP allows, and the next one (the
+ * click of the choice, a voice opened ahead) failed. keep_vo: the voice ended, but a VOSEEK will start it again */
+static void snd_reap(int keep_vo) {
+    for (int s = 0; s < NS; s++) {
+        if (!st[s].open || st[s].active || st[s].pending || (s == S_VO && keep_vo)) continue;
+        SDL_LockAudioDevice(audio_dev);
+        mpg123_handle *mh = st[s].mh; st[s].mh = spare.mh; st[s].open = 0; spare.mh = mh; /* spare's is always closed */
+        SDL_UnlockAudioDevice(audio_dev);
+        mpg123_close(mh);
+    }
 }
 static int prep_take(const char *path);
+static void prep_drop(int all);
 static int snd_open(int s, const char *path, int loop, float fadein, double at, int pending) {
     int ok = prep_take(path) || stream_open(&spare, path, loop) == 0;
+    if (!ok && file_exists(path)) { prep_drop(1); ok = stream_open(&spare, path, loop) == 0; } /* it is there: too many open files? */
     if (ok) {
         spare.loop = loop;
         if (at > 0.01) stream_seek(&spare, at);
@@ -650,30 +701,39 @@ static void snd_stop(int s, float fadeout) {
     else { st[s].active = 0; st[s].pending = 0; }
     SDL_UnlockAudioDevice(audio_dev);
 }
-/* the two sounds of moving through menus, decoded into memory by the background thread (60 KB together): opening an
- * mp3 costs ~30 ms on the PSP, a dropped frame or two for every press of the d-pad */
-static struct { const char *name; Sint16 *pcm; volatile int n; } sfxc[2] = {{"MainMenuRollover"}, {"Phone_button"}};
+/* the sounds of menus and choices, decoded into memory by the background thread (under 1 MB together): opening an mp3
+ * costs ~30 ms on the PSP, a dropped frame or two for every press, and one more open file */
+static struct { const char *name; Sint16 *pcm; int ch; volatile int n; } sfxc[] =
+    {{"MainMenuRollover"}, {"Phone_button"}, {"PhoneSelect"}, {"MainMenuPress"}, {"Phone_close"}};
+#define NSFXC (int)(sizeof sfxc / sizeof sfxc[0])
 static void sfx_load(void) {
     static Stream s;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < NSFXC; i++) {
         char r[128], p[512]; snprintf(r, sizeof r, "audio/%s.mp3", sfxc[i].name); asset_path(p, sizeof p, r);
         if (stream_open(&s, p, 0) != 0) continue;
-        const size_t cap = RATE * 2; /* bytes: a second at most; anything else keeps playing from its file */
-        unsigned char *b = s.rate == RATE && s.channels == 1 ? malloc(cap) : NULL;
+        const size_t cap = (size_t)RATE * 3 * 2 * (size_t)s.channels; /* bytes: 3 s at most; anything else keeps playing from its file */
+        unsigned char *b = s.rate == RATE ? malloc(cap) : NULL;
         size_t got = 0;
         while (b && got < cap) {
             size_t k = 0; int e = mpg123_read(s.mh, b + got, cap - got, &k);
             got += k; if (e != MPG123_OK || !k) break;
         }
-        if (b && got && got < cap) { void *fit = realloc(b, got); sfxc[i].pcm = fit ? fit : (void *)b; sfxc[i].n = (int)(got / 2); }
-        else free(b);
-        mpg123_close(s.mh);
+        if (b && got && got < cap) {
+            Sint16 *o = (Sint16 *)b; int n = (int)(got / 2) / s.channels, ch = s.channels;
+            if (ch == 2) { /* both sides the same: half the memory */
+                int same = 1; for (int k = 0; k < n && same; k++) same = o[k * 2] == o[k * 2 + 1];
+                if (same) { for (int k = 0; k < n; k++) o[k] = o[k * 2]; ch = 1; }
+            }
+            void *fit = realloc(b, (size_t)n * (size_t)ch * 2);
+            sfxc[i].pcm = fit ? fit : (void *)b; sfxc[i].ch = ch; __sync_synchronize(); sfxc[i].n = n;
+        } else free(b);
+        mpg123_close(s.mh); s.open = 0;
     }
     if (s.mh) { mpg123_delete(s.mh); s.mh = NULL; }
 }
 static void sfx(const char *name) {
-    for (int i = 0; i < 2; i++) if (sfxc[i].n && !strcmp(sfxc[i].name, name)) {
-        spare.pcm = sfxc[i].pcm; spare.pcm_n = sfxc[i].n; spare.pcm_at = 0; spare.rate = RATE; spare.has_carry = 0;
+    for (int i = 0; i < NSFXC; i++) if (sfxc[i].n && !strcmp(sfxc[i].name, name)) {
+        spare.pcm = sfxc[i].pcm; spare.pcm_n = sfxc[i].n; spare.pcm_ch = sfxc[i].ch; spare.pcm_at = 0; spare.rate = RATE; spare.has_carry = 0;
         spare.loop = 0; spare.gain = spare.target = 1; spare.step = 0; spare.pending = 0; spare.active = 1;
         snd_swap(S_SFX);
         return;
@@ -742,7 +802,9 @@ static SDL_mutex *pf_mx; static SDL_sem *pf_sem; static size_t pf_bytes, pf_cap 
 static struct { const char *path; char data[2048]; int len; } sjob[2] = {{"persist.txt"}, {"saves/slot0.txt"}};
 static int pf_alive; static volatile int sj_busy, save_bad; /* save_bad: the last automatic save could not be written (card full, locked or gone) */
 /* sound files opened ahead by that thread (the next scene's voice and ambience, a movie's sound): ~30 ms each */
-static struct { char path[256]; Stream s; int st, stamp; } prep[6]; /* st as in Pf; stamp: tex_stamp when asked for */
+#define SND_AHEAD 3 /* open nothing ahead while this many sound files are open: with data.pak, a video, a save being written
+                      and the sound started next that makes 7 files, and a real PSP has room for about 8 */
+static struct { char path[256]; Stream s; int st, stamp, seq; } prep[6]; static int prep_seq; /* st as in Pf; stamp: tex_stamp when asked for */
 static int file_put(const char *path, const char *data, int len);
 static int is_tl(const char *p) { size_t n = strlen(p); return n > 3 && !strcmp(p + n - 3, ".tl"); }
 static int pf_read(const char *p, unsigned char **raw, size_t *rawn, int *w, int *h, int *fmt) {
@@ -777,7 +839,7 @@ static int pf_worker(void *ud) {
             if (sj >= 0) { sn = sjob[sj].len; memcpy(sd, sjob[sj].data, (size_t)sn); sjob[sj].len = 0; sj_busy = 1; }
             if (sj >= 0) { SDL_UnlockMutex(pf_mx); save_bad = file_put(sjob[sj].path, sd, sn) < 0; sj_busy = 0; continue; }
             int pr = -1;
-            if (!pf_pause) for (int i = 0; i < 6 && pr < 0; i++) if (prep[i].st == 1) pr = i;
+            if (!pf_pause && __sync_fetch_and_add(&snd_files, 0) < SND_AHEAD) for (int i = 0; i < 6; i++) if (prep[i].st == 1 && (pr < 0 || prep[i].seq < prep[pr].seq)) pr = i; /* in the order asked for */
             if (pr >= 0) {
                 prep[pr].st = 2; pf_busy = 1; SDL_UnlockMutex(pf_mx);
                 int ok = stream_open(&prep[pr].s, prep[pr].path, 0) == 0;
@@ -813,7 +875,7 @@ static void snd_prep(const char *path) {
     SDL_LockMutex(pf_mx);
     int fr = -1, have = 0;
     for (int i = 0; i < 6; i++) { if (!prep[i].st) fr = i; else if (!strcmp(prep[i].path, path)) { have = 1; prep[i].stamp = tex_stamp; } }
-    if (!have && fr >= 0) { strcpy(prep[fr].path, path); prep[fr].stamp = tex_stamp; prep[fr].st = 1; SDL_SemPost(pf_sem); }
+    if (!have && fr >= 0) { strcpy(prep[fr].path, path); prep[fr].stamp = tex_stamp; prep[fr].seq = ++prep_seq; prep[fr].st = 1; SDL_SemPost(pf_sem); }
     SDL_UnlockMutex(pf_mx);
 }
 /* move a file opened ahead into `spare`; 0 if there is none (or it has not been started: opened by the caller) */
@@ -838,12 +900,13 @@ static void prep_drop(int all) {
     for (int i = 0; i < 6; i++) for (;;) {
         SDL_LockMutex(pf_mx);
         int busy = prep[i].st == 2, go = prep[i].st && (all || prep[i].stamp != tex_stamp);
-        if (go && prep[i].st == 3) mpg123_close(prep[i].s.mh);
+        if (go && prep[i].st == 3) { mpg123_close(prep[i].s.mh); prep[i].s.open = 0; }
         if (go && !busy) prep[i].st = 0;
         SDL_UnlockMutex(pf_mx);
         if (!go || !busy) break;
         SDL_Delay(2);
     }
+    SDL_SemPost(pf_sem); /* there may be room now for one that is still waiting */
 }
 /* hand a save to the thread (main thread). 0 if it cannot take it: write it here */
 static int save_later(const char *path, const char *data, int len) {
@@ -1272,7 +1335,7 @@ static void power_init(void) {
 }
 static void power_poll(void);
 static void sd_finish(void);
-static int sd_running(void);
+static int sd_running(void); static void sd_finish(void);
 static void autosave_now(const char *why);
 static void persist_save(void);
 /* crash guard: hwvideo.txt says "trying" while hardware video is unproven and "ok" once it has played. If the game
@@ -1303,6 +1366,7 @@ static int video_open(Video *vd, const char *webm_name, int loop) {
     int w = 0, h = 0;
 #ifdef __PSP__
     snprintf(p, sizeof p, "%s/video/%s.pmf", g_assets, base);
+    sd_finish(); /* the save data utility needs the memory that keeps the console from sleeping (sleep_hold): not while a decoder is set up */
     if (hw_state >= 0 && !hw_busy && (hw_state == 2 || file_exists(p)) && (vd->hwbuf = memalign(64, AVC_BUF_BYTES)) != NULL) {
         if (hw_state == 0) { hw_state = 1; hw_mark(hw_try); }
         if ((vd->hw = avc_open(p)) != NULL) { hw_busy = 1; hw_owner = vd; vd->fps = 30000.0 / 1001.0; w = 480; h = 272; }
@@ -1345,18 +1409,11 @@ static void video_close(Video *vd) {
 }
 /* advance to video time vt (seconds); decodes and drops frames as needed, converts only the newest */
 #ifdef __PSP__
-static int wake_trace; /* frames after wake still to log */
 static void power_poll(void) {
     static double retry_at;
     if (!audio_dev && now_s() >= retry_at) { /* audio failed to come back after wake: keep trying (the clock runs on it) */
         retry_at = now_s() + 2;
         if (audio_open() == 0) logf_("audio reopened late\n");
-    }
-    if (wake_trace > 0) {
-        static unsigned last; static int n;
-        if (n++ % 10 == 0) logf_("wake trace: frame %d, state %d, audio callbacks +%u\n", n, script_state(), audio_calls - last);
-        last = audio_calls;
-        if (--wake_trace == 0) { n = 0; logf_("wake trace done\n"); }
     }
     if (!pw_req) { if (!sd_running()) sleep_hold(1); return; }
     autosave_now("sleep"); persist_save(); save_wait(); /* first: the battery may run out while the console sleeps */
@@ -1378,7 +1435,7 @@ static void power_poll(void) {
     sceGeDrawSync(0);
     sceDisplayWaitVblankStart();
     logf_("sleep: decoder parked%s, audio closed\n", vd ? " (cutscene playing)" : "");
-    log_lock(); if (g_log) { fclose(g_log); g_log = NULL; } log_unlock();
+    log_lock(); log_on = 0; log_unlock(); /* lines from now on are written after wake */
     dev_sync();
     pw_ack = 1;
     sleep_hold(0); /* now the console may sleep */
@@ -1393,13 +1450,12 @@ static void power_poll(void) {
         wake_card_ms = tries * 100;
     }
     pf_pause = 0; if (pf_sem) SDL_SemPost(pf_sem);
-    log_lock(); g_log = fopen("player.log", "a"); log_unlock();
+    log_lock(); log_on = 1; log_unlock();
     logf_("wake%s, card ready after %d ms\n", pw_timeout ? " (sleep came before the decoder was parked)" : "", 200 + wake_card_ms);
     int ns = streams_unpark(); /* before the audio thread starts reading them */
     int ar = -1;
     for (int i = 0; i < 10 && (ar = audio_open()) != 0; i++) sceKernelDelayThread(100000);
     logf_("wake: audio reopened %s, %d sound(s) back at their position\n", ar == 0 ? "ok" : SDL_GetError(), ns);
-    wake_trace = 90;
     wake_pause = 1; /* game_frame opens the pause menu if a scene is playing */
     if (vd && vd->hw) {
         if (hw_state == 0) { hw_state = 1; hw_mark(hw_try); }
@@ -1419,6 +1475,7 @@ static void video_update(Video *vd, double vt) {
     }
 #ifdef __PSP__
     if (vd->hw) {
+        if (vd->next > target) { avc_idle(vd->hw); return; } /* a 30 fps video: every other frame has nothing to decode */
         int got_any = 0, guard = 0; const uint32_t *fr = NULL;
         /* at most ~100 ms of decoding per displayed frame (a video that falls behind catches up over the next frames
            instead of freezing the screen for seconds), and none once sleep is requested: the power callback waits
@@ -1429,7 +1486,7 @@ static void video_update(Video *vd, double vt) {
             if (r <= 0) {
                 double rw0 = now_s();
                 if (r == 0 && vd->loop && vd->next > 0 && avc_rewind(vd->hw) == 0) {
-                    static int nlog; if (nlog++ < 3) logf_("video %s looped, rewind %.1f ms\n", vd->name, (now_s() - rw0) * 1000);
+                    static int nlog; if (nlog++ < 3) logq_("video %s looped, rewind %.1f ms\n", vd->name, (now_s() - rw0) * 1000);
                     vd->t_start += vd->next / vd->fps; target -= vd->next; vd->next = 0; continue;
                 }
                 vd->ended = 1; break;
@@ -1892,6 +1949,7 @@ static int seen_tip, new_ending;
 static int seen_last_video; /* The Flip Side: scene_S0999 was watched (persistent.seen_last_video_message) */
 
 static int sd_dirty; /* a save file changed since the last copy to system save data (see sd_pump) */
+static int sd_soon;  /* ... one the player saved: copy it at once. Automatic saves (every 30 s) wait for a few minutes, the title screen or the exit */
 /* Saves survive power loss mid-write: write "<path>.tmp", then swap it in. The PSP's rename will not replace an
    existing file, so the old one is removed first; if power dies between the two steps, safe_open finds the .tmp. */
 static FILE *safe_begin(const char *path, char *tmp, size_t n) { snprintf(tmp, n, "%s.tmp", path); return fopen(tmp, "w"); }
@@ -1908,7 +1966,7 @@ static int safe_commit(FILE *f, const char *path, const char *tmp) {
     remove(path);
     int r = rename(tmp, path);
     if (r != 0) logf_("rename %s failed\n", tmp); /* the data is safe in the .tmp: safe_open finishes the swap */
-    sd_dirty = 1;
+    sd_dirty = 1; if (!strncmp(path, "saves/slot", 10) && path[10] != '0') sd_soon = 1;
 #ifdef __PSP__
     dev_sync(); /* and the swap itself */
     if (now_s() - y0 > 0.1) logf_("slow: syncing %s took %.0f ms\n", path, (now_s() - y0) * 1000);
@@ -2038,6 +2096,8 @@ static int slot_valid(const SaveSlot *sl) {
     char p[600]; snprintf(p, sizeof p, "%s/tl/%s.tl", g_assets, sl->label);
     return vf_exists(p);
 }
+/* once, at the start: slot_write keeps the list current. Reading 7 files again (and waiting for an automatic save) each
+ * time the list opened froze the picture for 0.3 s */
 static void slots_load(void) {
     save_wait(); /* the automatic save may still be on its way to the card: read now, the list showed (and loaded) the one
                     before, or none at all between its two files being swapped */
@@ -2199,9 +2259,9 @@ static void sd_pump(void) {
         }
         return;
     }
-    if (!sd_dirty || hw_busy || now_s() - sd_last < (sd_fails ? 30 : 2)) return; /* coalesce bursts; slow retries */
+    if (!sd_dirty || hw_busy || now_s() - sd_last < (sd_fails ? 30 : sd_soon || !sd_last || script_state() == 1 /* title screen */ ? 2 : 180)) return; /* coalesce bursts; slow retries */
     int n = sd_pack();
-    sd_dirty = 0; sd_last = now_s();
+    sd_dirty = sd_soon = 0; sd_last = now_s();
     /* counted like a failed write: retried forever, it also kept the title video (sd_pending) from ever starting */
     if (n > 0 && sd_start(PSP_UTILITY_SAVEDATA_AUTOSAVE, n) < 0) sd_dirty = ++sd_fails < 3;
 }
@@ -2452,7 +2512,7 @@ static void start_scene_at(const char *label_in, float t0) {
 static void scene_seek(float t0) {
     clock_set(t0);
     SDL_LockAudioDevice(audio_dev);
-    if (strcmp(S.vo, "-") && st[S_VO].mh) {
+    if (strcmp(S.vo, "-") && st[S_VO].open) {
         int si; double pos = vo_pos_at(t0, &si);
         for (int i = 0; i < S.nseek; i++) S.seek[i].done = i <= si;
         if (pos < 0) { st[S_VO].pending = 1; }
@@ -2469,7 +2529,7 @@ static void scene_events(float t) {
     for (int i = 0; i < S.nseek; i++) if (!S.seek[i].done && t >= S.seek[i].t) {
         S.seek[i].done = 1;
         SDL_LockAudioDevice(audio_dev);
-        if (st[S_VO].mh && strcmp(S.vo, "-")) { stream_seek(&st[S_VO], S.seek[i].pos); st[S_VO].active = 1; st[S_VO].pending = 0; }
+        if (st[S_VO].open && strcmp(S.vo, "-")) { stream_seek(&st[S_VO], S.seek[i].pos); st[S_VO].active = 1; st[S_VO].pending = 0; }
         SDL_UnlockAudioDevice(audio_dev);
     }
     for (int i = 0; i < S.namb; i++) {
@@ -2637,7 +2697,7 @@ static void set_state(int s) {
 static double st_time(void) { return now_s() - state_t0; }
 
 static void release_menu_gui(void) {
-    const char *names[] = {"main_menu", "logo", "nvl", "text_access", "et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight",
+    const char *names[] = {"main_menu", "text_access", "et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight",
                            "et_back", "et_scroll", "et_bubble", "newgame", "newgame_selected", "continue",
                            "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected",
                            "hover_bar", "sparkle_0", "sparkle_1"};
@@ -2947,9 +3007,12 @@ static int save_slot_first(void) {
     for (int i = 1; i < NSLOT; i++) { if (!slots[i].used) return i; if (slots[i].when < slots[old].when) old = i; }
     return old;
 }
+/* the original's nvl.png: black, alpha 204. Drawn as a rectangle, and the logo stays loaded: reading both from the card
+ * made every pause drop six frames */
+static void menu_dark(void) { fill(0, 0, 480, 272, 0, 0, 0, 204); }
 static void pause_frame(void) {
     draw_backdrop();
-    gui_draw("nvl", 0, 0, 1);
+    menu_dark();
     /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 (the later games: 700x395) */
     float f = (float)st_time(); if (f > 1) f = 1;
     float e = ease_in(f);
@@ -2962,7 +3025,7 @@ static void pause_frame(void) {
     for (int i = 0; i < n; i++) {
         if (i == sub_sel) hl_bar(193, Y_OFF + 92 + i * 18 - 1, text_w(&f_ui, PAUSE_ITEMS[i], NULL) + 12, 18, 0xff, 0xff, 0xff, 40);
         if (i == sub_sel) fill(193, Y_OFF + 92 + i * 18 + 2, 2, 12, 0x66, 0xc1, 0xe0, 255);
-        text_draw(&f_ui, 199, Y_OFF + 92 + i * 18, PAUSE_ITEMS[i], NULL, i == sub_sel ? C_HOVER : (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
+        text_draw(&f_ui, 199, Y_OFF + 92 + i * 18, PAUSE_ITEMS[i], NULL, i == 2 && !can_autosave() ? C_GREY : i == sub_sel ? C_HOVER : (SDL_Color){0xd0, 0xd0, 0xd0, 255}, 255);
     }
     { /* clock and battery, top right */
         char info[64]; int secs, pct; SDL_PowerState ps = SDL_GetPowerInfo(&secs, &pct);
@@ -2980,14 +3043,14 @@ static void pause_frame(void) {
     if (blog_n) PROMPTS("l", "Backlog", "cross", "Select", "circle", "Back"); else PROMPTS("cross", "Select", "circle", "Back");
     if (pressed[B_L] && blog_n) { sfx("MainMenuRollover"); set_state(ST_BACKLOG); return; }
     if (pressed[B_START] || pressed[B_BACK] || (pressed[B_OK] && sub_sel == 0)) {
-        game_paused = 0; gui_release("nvl"); gui_release("logo"); set_state(ST_GAME); return;
+        game_paused = 0; set_state(ST_GAME); return;
     }
-    if (pressed[B_OK]) {
+    if (pressed[B_OK] && !(sub_sel == 2 && !can_autosave())) { /* the reward scene is no place in the story: nothing to save */
         sfx("MainMenuPress");
         if (sub_sel == 1) { pause_return_state = ST_PAUSE; set_state(ST_OPTIONS); }
-        else if (sub_sel == 2) { slots_load(); set_state(ST_SAVE); sub_sel = save_slot_first(); }
-        else if (sub_sel == 3) { slots_load(); slots_from_pause = 1; set_state(ST_LOAD); }
-        else if (sub_sel == 4) { gui_release("nvl"); gui_release("logo"); go_main_menu(); }
+        else if (sub_sel == 2) { set_state(ST_SAVE); sub_sel = save_slot_first(); }
+        else if (sub_sel == 3) { slots_from_pause = 1; set_state(ST_LOAD); }
+        else if (sub_sel == 4) { go_main_menu(); }
     }
 }
 
@@ -2996,7 +3059,7 @@ static void slots_frame(int saving) {
     static int confirm = -1;                    /* slot waiting for "Overwrite this save?" */
     static double toast_until; static int toast_ok; /* "Saved" / "Save failed" under the title */
     int ingame = saving || slots_from_pause;
-    if (ingame) { draw_backdrop(); gui_draw("nvl", 0, 0, 1); }
+    if (ingame) { draw_backdrop(); menu_dark(); }
     else { gui_draw("main_menu", 0, 0, 1); fill(0, 0, 480, 272, 0, 0, 0, 195); } /* the title art is bright in places: the grey texts need it this dark */
     text_draw(&f_ui, 40, Y_OFF + 14, saving ? "Save" : "Load", NULL, C_WHITE, 255);
     static double opened; if (opened != state_t0) { opened = state_t0; confirm = -1; toast_until = 0; } /* screen just opened */
@@ -3055,7 +3118,7 @@ static void slots_frame(int saving) {
             if (saving) do_save = sub_sel;
             else if (slots[sub_sel].used) {
                 sfx("MainMenuPress");
-                if (slots_from_pause) { gui_release("nvl"); gui_release("logo"); slots_from_pause = 0; }
+                if (slots_from_pause) { slots_from_pause = 0; }
                 load_slot(sub_sel);
                 return;
             }
@@ -3072,7 +3135,7 @@ static void slots_frame(int saving) {
 /* ---------------------------------------------------------------- options */
 static void options_frame(void) {
     int from_game = pause_return_state == ST_PAUSE;
-    if (from_game) { draw_backdrop(); gui_draw("nvl", 0, 0, 1); }
+    if (from_game) { draw_backdrop(); menu_dark(); }
     else { gui_draw("main_menu", 0, 0, 1); fill(0, 0, 480, 272, 0, 0, 0, 195); } /* the title art is bright in places: the grey texts need it this dark */
     text_draw(&f_ui, 40, Y_OFF + 14, "Options", NULL, C_WHITE, 255);
     enum { NOPT = 6, O_RETURN = NOPT - 1 };
@@ -3343,7 +3406,7 @@ static void later_menu_bg(void) {
        as the title is up: let a pending copy finish first (about a second), showing the video's first frame */
     if (!mm_vid.open && !mm_vid_failed && !sd_pending()) {
         if (video_open(&mm_vid, "bg_living.webm", 1) != 0) mm_vid_failed = 1;
-        else { mm_vid_t0 = now_s(); logf_("title video started\n"); }
+        else { mm_vid_t0 = now_s(); logq_("title video started\n"); }
     }
     /* video_update keeps loop time relative to t_start (it adds one loop's length on each rewind): without
        subtracting it, every frame after the first loop tried to decode the gap again (up to 600 frames) */
@@ -3422,6 +3485,17 @@ static int list_menu_move(int from, int has_phone) {
     if (pressed[B_RIGHT]) return from == 4 && !reup ? col : has_phone ? 5 : from;
     return from;
 }
+/* the phone's pictures (1.6 MB unpacked), read ahead while the title screen is up: opening it took 0.3 s */
+static void phone_ahead(void) {
+    static double asked; if (asked == state_t0 || st_time() < 1.5) return;
+    asked = state_t0;
+    if (heap_left() < 8L << 20) return;
+    pf_cap = 3u << 20;
+    const char *names[] = {"et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight", "et_back", "et_scroll", "et_bubble"};
+    for (int i = 0; i < 8; i++) for (int k = 0; k < ngui; k++) if (!strcmp(gui[k].name, names[i]) && !gui[k].te) {
+        char p[512]; snprintf(p, sizeof p, "%s/gui/%s.c9t", g_assets, names[i]); pf_queue(p);
+    }
+}
 static void main_frame(void) {
     if (nm_pending) { /* "new message" animation, pre-composited over the menu (tools/assets.py conv_newmessage) */
         if (!nm_vid.open) { mm_video_close(); /* one hardware stream at a time */ if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
@@ -3435,6 +3509,7 @@ static void main_frame(void) {
     static int ng_confirm; static double ng_opened; /* New Game over a game in progress: ask first */
     if (ng_opened != state_t0) { ng_opened = state_t0; ng_confirm = 0; }
     int has_phone = flip || nseen > 0; /* The Flip Side shows it from the start */
+    if (has_phone) phone_ahead();
     if (!ng_confirm) {
         int to = flip ? flip_menu_move(sub_sel) : list_menu_move(sub_sel, has_phone);
         if (to != sub_sel) { sub_sel = to; sfx("MainMenuRollover"); }
@@ -3483,7 +3558,7 @@ static void main_frame(void) {
         fill(bx, by, bw, bh, 0x12, 0x12, 0x16, 240); fill(bx, by, bw, 2, 0x66, 0xc1, 0xe0, 255);
         const char *q = "Start a new game?";
         text_draw(&f_ui, 240 - text_w(&f_ui, q, NULL) / 2, by + 12, q, NULL, C_WHITE, 255);
-        const char *l1 = "Resume will then continue the new game.", *l2 = "Your save slots are kept.";
+        const char *l1 = "After the opening, Resume continues the new game.", *l2 = "Your save slots are kept.";
         text_draw(&f_small, 240 - text_w(&f_small, l1, NULL) / 2, by + 34, l1, NULL, (SDL_Color){0xc8, 0xc8, 0xc8, 255}, 255);
         text_draw(&f_small, 240 - text_w(&f_small, l2, NULL) / 2, by + 48, l2, NULL, (SDL_Color){0xc8, 0xc8, 0xc8, 255}, 255);
         PROMPTS("cross", "Start", "circle", "Cancel");
@@ -3502,7 +3577,7 @@ static void main_frame(void) {
         if (sub_sel != 5 && new_ending) { new_ending = 0; persist_save(); }
         switch (sub_sel) {
         case 0: if (slots[0].used) ng_confirm = 1; else new_game(); break;
-        case 1: slots_load(); slots_from_pause = 0; set_state(ST_LOAD); break;
+        case 1: slots_from_pause = 0; set_state(ST_LOAD); break;
         case 2: pause_return_state = ST_MAIN; set_state(ST_OPTIONS); break;
         case 3: set_state(ST_ABOUT); break;
         case 4: set_state(ST_QUIT); break;
@@ -3645,9 +3720,10 @@ int main(int argc, char **argv) {
     scePowerSetClockFrequency(333, 333, 166);
     snprintf(g_assets, sizeof g_assets, ".");
     dev_init();
-    g_log = fopen("player.log", "w");
+    remove("player.old.log"); rename("player.log", "player.old.log"); /* a crash can still be read after the next start */
+    log_on = 1;
     log_mx = SDL_CreateMutex();
-    logf_("start (%s)\n", g_dev);
+    logf_("start (%s, firmware %08x)\n", g_dev, (unsigned)sceKernelDevkitVersion());
     { /* heap size: the biggest block malloc can hand out before anything is loaded (about 21 MB on a PSP-1000) */
         size_t lo = 0, hi = 64u << 20;
         while (hi - lo > 64 * 1024) { size_t m = (lo + hi) / 2; void *p = malloc(m); if (p) { free(p); lo = m; } else hi = m; }
@@ -3830,6 +3906,7 @@ int main(int argc, char **argv) {
 #endif
         { double s0 = now_s(); sd_pump(); double sd_ms = (now_s() - s0) * 1000; if (sd_ms > 100) logf_("slow: save data step %.0f ms\n", sd_ms); }
         input_poll();
+        { int more = 0; for (int i = 0; i < S.nseek; i++) more |= !S.seek[i].done; snd_reap(more && state != ST_MAIN); }
         double f0 = now_s();
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
@@ -3876,6 +3953,7 @@ int main(int argc, char **argv) {
     avc_global_finish();
     hw_unmark();
     sleep_hold(0);
+    log_flush();
 #endif
     SDL_CloseAudioDevice(audio_dev);
     SDL_Quit();

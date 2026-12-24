@@ -28,6 +28,11 @@ ASAN_OPTIONS=detect_leaks=0 python3 -I common/qa/input_fuzz.py ./player_asan <PS
 ```
 Without the `-rpath`, SDL2 aborts before `main` with no message, which looks like a crash of the game.
 
+Add `-DFDMAX=8 -include common/qa/file_limit.h` and run with `FDABORT=1` to test with a real PSP's limit on open files.
+
+**Check that the new build is the one you test.** A copied build folder still pointed at the old source: "Built target", all
+tests passed, on the old player. Look for a line in the log that only the new version writes.
+
 **A test that covered nothing also reports no errors.** Our first random-press runs were cut off before they wrote a log:
 "0 errors" from 0 presses. `input_fuzz.py` counts presses and the menus reached, and treats a run without any as failed.
 

@@ -173,7 +173,7 @@ int avc_next(AvcStream *s, void *buf, const uint32_t **frame) {
             }
             return 0;
         }
-        feed(s, FEED_FRAME);
+        if (sceMpegRingbufferAvailableSize(&s->rb) > RB_PACKETS - 64) feed(s, FEED_FRAME); /* running low: avc_idle had no turn */
         SceInt32 attr = 0;
         TR("  getau %d\n", s->frames);
         int r = sceMpegGetAvcAu(&s->mpeg, s->vs, &s->au, &attr);
@@ -200,6 +200,9 @@ int avc_next(AvcStream *s, void *buf, const uint32_t **frame) {
     }
     return -1;
 }
+
+/* between two pictures: read ahead, so that the frame that decodes does not have to */
+void avc_idle(AvcStream *s) { if (s && s->rb_mem && !s->drained && sceMpegRingbufferAvailableSize(&s->rb) >= FEED_FRAME) feed(s, FEED_FRAME); }
 
 void avc_suspend(AvcStream *s) {
     if (!s) return;

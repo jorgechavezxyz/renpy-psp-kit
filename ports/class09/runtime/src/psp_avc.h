@@ -19,6 +19,7 @@ int  avc_rewind(AvcStream *s);
 void avc_close(AvcStream *s);
 /* PSP sleep: avc_suspend frees the decoder and file (keeps the stream's GOP index); after wake, avc_resume rebuilds
  * it at the GOP holding `frame` and returns that GOP's first frame number (or <0). Files use fixed 59-frame GOPs. */
+void avc_idle(AvcStream *s); /* call on frames without a new picture */
 void avc_suspend(AvcStream *s);
 int  avc_resume(AvcStream *s, int frame);
 void avc_global_finish(void);         /* before exiting: sceMpegFinish + unload modules (exiting with them live crashed) */

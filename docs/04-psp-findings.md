@@ -135,6 +135,24 @@ seven hours asleep.
   with US dates, so `localtime` is an hour off elsewhere and in winter. Compute local time from the console's own time zone
   and daylight saving settings, and follow its 12/24-hour setting.
 
+## Open files
+*(fixed in v1.5.1; the failures are from a real PSP's log, the cause was reproduced on the desktop)*
+- **A real PSP allows few open files at once.** Another developer's notes say about 8. PPSSPP doesn't enforce it. Our log showed
+  `mpg123_open` failing for files that were there, always at a choice. The player held 9 or 10: log, `data.pak`, three sounds
+  that had ended but were never closed, and the next scenes' sounds opened ahead. A save can fail the same way.
+- Close a sound's file when it ends. Don't hold the log open. Play short menu sounds from memory. Cap what is opened ahead.
+  Ours peaks at 5 now. Test with [`file_limit.h`](../common/qa/file_limit.h).
+- Log the error number and how many files are open when an open fails, and keep the previous run's log
+  (`player.old.log`): the next start used to wipe the evidence of a crash.
+
+## Stalls a real PSP showed and PPSSPP hid
+*(fixed in v1.5.1; tested in PPSSPP and on the desktop, not yet timed on a real PSP)*
+- **Seeking far into an mp3 reads everything before it** (2 MB for a line three minutes in). `MPG123_FUZZY` is quick but landed
+  more than 70 ms off in most files. With a constant bitrate a frame's place can be worked out to the byte: check its header
+  there, then `mpg123_set_index`. Sample-exact in 2,015 tests, 96 KB read at most.
+- Don't reread save files when their list opens, or big pictures at every pause (a dark layer is one rectangle).
+- With 30 fps video, read ahead on the frames that have no new picture.
+
 ## Exit
 - Exiting with sceMpeg modules still loaded **crashed** the PSP (power-off). Call `sceMpegFinish` and unload the
   modules before `sceKernelExitGame`.

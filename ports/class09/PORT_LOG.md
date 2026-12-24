@@ -279,7 +279,7 @@ Handoff rule: each workstream finishes by writing its outputs in the data-contra
 - Tested for v1.4: desktop scenetest and jumptest on both games; PPSSPP idle title, sleep mid-scene, on the title and in an
   ending movie, damaged saves. **Not tested on a real PSP:** v1.4 as a whole, and The Re-Up's title fix in particular.
 
-## The Flip Side and two audit rounds (after v1.4, 2026-12)
+## The Flip Side and two audit rounds (v1.5, 2026-12)
 - **The Flip Side**: third profile. 106 labels, 9 menus, 5 endings, 3,475 lines, 203 MB. Rotating openings, free-standing title
   buttons with sparkles, widened flip phones, three secret videos and a closing message. An unknown game is now refused.
 - **Scene openings were missing in all three games**, v1.4 included: the extractor set the scene clock to 0 where
@@ -296,3 +296,14 @@ Handoff rule: each workstream finishes by writing its outputs in the data-contra
 - Speed: the heaviest scene draws about 4 screens per frame and holds ~60 fps in PPSSPP; memory peak 9.4 of 19 MB.
 - Tests on the final build: scenes 176/162/106 on desktop and PPSSPP, jumps 176/161/105, audit 0 problems, several thousand
   random presses with sanitizers without a report, sleep/wake and saving in PPSSPP. **Not tested on a real PSP.**
+
+## First log from a real PSP (v1.5.1, 2026-12)
+- **Sounds missing at choices:** four failed opens in the log of the first game. The player held 9 or 10 files there and a PSP
+  allows about 8. Ended sounds are now closed every frame, the log is open only while it is written, menu sounds play from
+  memory and at most three sounds are opened ahead: 5 files at the peak.
+- Pauses in that log (pause menu ~100 ms, Save/Load ~300 ms, phone ~300 ms, ending videos 55-59 fps): fewer reads in the
+  menus, phone pictures loaded on the title screen, exact mp3 seeks without reading the file up to that point, video read-ahead.
+- System save data is copied every 3 minutes instead of after each automatic save, and before a hardware video starts.
+- The Flip Side left an empty log on that PSP. Not reproduced, cause unknown. The previous log is now kept (`player.old.log`).
+- Tests: scenes 176/162/106 on desktop and PPSSPP, jumps 177/162/106 and random presses with sanitizers and a limit of 8 open
+  files, sleep on the title, in a cutscene and in a scene in PPSSPP. **v1.5.1 has not run on a real PSP yet.**

@@ -16,6 +16,7 @@ Game-independent pieces. A new port copies or imports these.
 | `qa/zz_refcap.rpy` | Ren'Py capture mod for a game **copy**: screenshots at exact voice-channel times, at times from the start of the label (`C09_CLOCK=scene`), or of named screens. |
 | `qa/compare.py` | Port vs. Ren'Py frame comparison sheet + error numbers. Takes any desktop player and a converted game (`--player`, `--assets`). |
 | `qa/ppsspp_test.py` | Every-scene test and a scripted session in PPSSPP for several games at once, on temporary copies it removes again. |
+| `qa/file_limit.h` | Makes a desktop build fail when it holds more files open than a real PSP allows. |
 | `qa/input_fuzz.py` | Random button presses on the desktop player (best with sanitizers), with repeatable seeds and a count of the menus reached. |
 | `unrpyc/` | unrpyc (MIT), vendored with its LICENSE. `VERSION` records the upstream commit. Supports Ren'Py 6.18 through 8 (older games need unrpyc's `legacy` branch). |
 

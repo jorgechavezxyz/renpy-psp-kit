@@ -6,7 +6,7 @@ of the game.
 
 Three games are ported this way: **Class of '09**, **Class of '09: The Re-Up** and **Class of '09: The Flip Side** (all
 Ren'Py 7.5). They run at 60 fps with hardware-decoded cutscenes and sleep/wake support, from one player program and one
-converter app for Windows and macOS. The full source (after v1.4) is in [`ports/class09/`](ports/class09/).
+converter app for Windows and macOS. The full source (v1.5.1) is in [`ports/class09/`](ports/class09/).
 
 > **Never commit game files.** No images, audio, video, fonts, `.rpy`/`.rpyc`/`.rpa` files, decompiled scripts or
 > converted assets. Ports ship as code plus a converter that runs on the player's own copy. `.gitignore` blocks

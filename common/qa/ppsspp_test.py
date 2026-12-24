@@ -24,6 +24,7 @@ def main():
     ap.add_argument("games", nargs="+")
     ap.add_argument("--script")
     ap.add_argument("--start", help="LABEL:SECONDS (one game at a time)")
+    ap.add_argument("--logs", help="keep the players' logs in this folder")
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--ppsspp", default=APP)
     ap.add_argument("--memstick", default="~/.config/ppsspp/PSP", help="PPSSPP's PSP folder")
@@ -72,6 +73,9 @@ def main():
             p.wait()
             lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
             bad = [x for x in lines if FAIL.search(x)]
+            if a.logs:
+                Path(a.logs).mkdir(parents=True, exist_ok=True)
+                (Path(a.logs) / f"{name}-{kind}.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
             ok &= done and not bad
             print(f"{name} {kind}: {'finished' if done else 'DID NOT FINISH'}")
             for x in [x for x in lines if "SCENETEST DONE" in x or x.startswith(("SCRIPT ", "wake:"))] + bad[:10]:

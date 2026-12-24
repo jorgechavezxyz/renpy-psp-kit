@@ -17,7 +17,7 @@ from pathlib import Path
 import pipeline
 
 APP = "Class of '09 PSP Converter"
-VERSION = "1.4"
+VERSION = "1.5.1"
 
 
 # ---------------------------------------------------------------- guesses for the two folders
