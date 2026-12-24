@@ -78,6 +78,7 @@ jobs:
         with:
           name: Class09Converter-${{ matrix.plat }}
           path: Class09Converter-${{ matrix.plat }}.zip
+          retention-days: 7  # private repos have little storage; releases keep their own copy
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
